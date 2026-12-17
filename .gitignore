@@ -25,3 +25,7 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+
+# Project specific
+Зародыш общий центр сети.html
+scripts/import-doc.js

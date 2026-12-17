@@ -234,8 +234,8 @@ GET {{baseUrl}}/thread/
 # Ожидается: 200 OK с count: 0
 GET {{baseUrl}}/messages?topic=nonexistent_topic
 
-#### 7. POST /messages с несуществующим parent_id -> 201 Created (создастся, но ветка будет разорвана)
-# Ожидается: 201 Created (store.js не валидирует существование parent_id)
+#### 7. POST /messages с несуществующим parent_id -> 400 Bad Request
+# Ожидается: 400 Bad Request
 POST {{baseUrl}}/messages
 Content-Type: application/json; charset=utf-8
 

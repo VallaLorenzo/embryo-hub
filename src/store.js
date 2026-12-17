@@ -35,6 +35,14 @@ function appendMessage(payload) {
   if (!msg.text.trim()) {
     throw new Error('Field "text" is required');
   }
+  for (const key of ['id', 'topic', 'from', 'to', 'kind', 'status']) {
+    if (typeof msg[key] !== 'string') throw new Error(`Field "${key}" must be a string`);
+  }
+  const all = readAll();
+  if (all.some(m => m.id === msg.id)) throw new Error(`Duplicate id: ${msg.id}`);
+  if (msg.parent_id && !all.some(m => m.id === msg.parent_id)) {
+    throw new Error(`Unknown parent_id: ${msg.parent_id}`);
+  }
 
   fs.appendFileSync(EVENTS_FILE, JSON.stringify(msg) + '\n', 'utf8');
   return msg;
@@ -49,7 +57,9 @@ function getThread(targetId) {
   // Поднимаемся вверх до корня
   const chain = [];
   let curr = target;
-  while (curr) {
+  const seen = new Set();
+  while (curr && !seen.has(curr.id)) {
+    seen.add(curr.id);
     chain.unshift(curr);
     curr = curr.parent_id ? byId.get(curr.parent_id) : null;
   }

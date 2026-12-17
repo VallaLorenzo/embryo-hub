@@ -48,12 +48,22 @@ function serveStatic(req, res) {
   });
 }
 
+const MAX_BODY = 1024 * 1024;
+const ALLOWED_HOSTS = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
-    let body = '';
-    req.on('data', chunk => { body += chunk; });
+    const chunks = [];
+    let size = 0;
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size <= MAX_BODY) chunks.push(chunk);
+    });
     req.on('end', () => {
+      if (size > MAX_BODY) return reject(new Error('Body too large'));
       try {
+        // Склеиваем байты до декодирования, чтобы не портить кириллицу
+        const body = Buffer.concat(chunks).toString('utf8');
         resolve(body ? JSON.parse(body) : {});
       } catch (err) {
         reject(new Error('Invalid JSON'));
@@ -64,6 +74,15 @@ function readBody(req) {
 }
 
 const server = http.createServer(async (req, res) => {
+  // Защита от чужих веб-страниц, открытых в том же браузере
+  const { host, origin } = req.headers;
+  if (!ALLOWED_HOSTS.has(host) || (origin && origin !== `http://${host}`)) {
+    return sendJson(res, 403, { error: 'Forbidden' });
+  }
+  if (req.method === 'POST' && !String(req.headers['content-type']).startsWith('application/json')) {
+    return sendJson(res, 415, { error: 'Content-Type must be application/json' });
+  }
+
   const url = new URL(req.url, `http://${req.headers.host}`);
   const { pathname, searchParams } = url;
 

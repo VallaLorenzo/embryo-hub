@@ -157,7 +157,7 @@
   </main>
 
   <script>
-    const API_BASE = 'http://127.0.0.1:3000';
+    const API_BASE = '';
     let allMessages = [];
     let selectedId = null;
 
@@ -196,16 +196,16 @@
       const froms = [...new Set(allMessages.map(m => m.from).filter(Boolean))];
 
       const topicSel = document.getElementById('topicFilter');
-      topicSel.innerHTML = '<option value="">Все топики</option>' + topics.map(t => `<option value="${t}">${t}</option>`).join('');
+      topicSel.innerHTML = '<option value="">Все топики</option>' + topics.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
 
       const kindSel = document.getElementById('kindFilter');
-      kindSel.innerHTML = '<option value="">Все типы</option>' + kinds.map(k => `<option value="${k}">${kindLabels[k] || k}</option>`).join('');
+      kindSel.innerHTML = '<option value="">Все типы</option>' + kinds.map(k => `<option value="${escapeHtml(k)}">${escapeHtml(kindLabels[k] || k)}</option>`).join('');
 
       const statusSel = document.getElementById('statusFilter');
-      statusSel.innerHTML = '<option value="">Все статусы</option>' + statuses.map(s => `<option value="${s}">${s}</option>`).join('');
+      statusSel.innerHTML = '<option value="">Все статусы</option>' + statuses.map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('');
 
       const fromSel = document.getElementById('fromFilter');
-      fromSel.innerHTML = '<option value="">Все авторы</option>' + froms.map(f => `<option value="${f}">${f}</option>`).join('');
+      fromSel.innerHTML = '<option value="">Все авторы</option>' + froms.map(f => `<option value="${escapeHtml(f)}">${escapeHtml(f)}</option>`).join('');
     }
 
     function getFilteredMessages() {
@@ -233,12 +233,12 @@
       }
 
       list.innerHTML = filtered.map(m => `
-        <li data-id="${m.id}" class="${selectedId === m.id ? 'selected' : ''}">
+        <li data-id="${escapeHtml(m.id)}" class="${selectedId === m.id ? 'selected' : ''}">
           <div class="msg-meta">
-            <span class="msg-kind kind-${m.kind}">${kindLabels[m.kind] || m.kind}</span>
-            ${m.topic ? ` · ${m.topic}` : ''}
-            · Round ${m.round}
-            · ${m.from} → ${m.to}
+            <span class="msg-kind kind-${escapeHtml(m.kind)}">${escapeHtml(kindLabels[m.kind] || m.kind)}</span>
+            ${m.topic ? ` · ${escapeHtml(m.topic)}` : ''}
+            · Round ${escapeHtml(m.round)}
+            · ${escapeHtml(m.from)} → ${escapeHtml(m.to)}
           </div>
           <div class="msg-text">${escapeHtml(m.text)}</div>
         </li>
@@ -302,8 +302,8 @@
       html += `<div class="node-card ${isRoot ? 'root' : 'reply'}">`;
       html += `<div class="node-header">`;
       html += `<span class="node-id">${escapeHtml(msg.id)}</span>`;
-      html += `<span class="node-round">Round ${msg.round}</span>`;
-      html += `<span class="msg-kind kind-${msg.kind}">${kindLabels[msg.kind] || msg.kind}</span>`;
+      html += `<span class="node-round">Round ${escapeHtml(msg.round)}</span>`;
+      html += `<span class="msg-kind kind-${escapeHtml(msg.kind)}">${escapeHtml(kindLabels[msg.kind] || msg.kind)}</span>`;
       html += `<span class="node-from">${escapeHtml(msg.from)}</span>`;
       html += `<span class="node-to">→ ${escapeHtml(msg.to)}</span>`;
       html += `<span class="node-time">${formatTime(msg.created_at)}</span>`;
