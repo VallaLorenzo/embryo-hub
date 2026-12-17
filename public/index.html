@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Embryo Hub — Дерево сообщений</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      margin: 0;
+      background: #f5f5f5;
+      color: #333;
+    }
+    header {
+      background: #2c3e50;
+      color: white;
+      padding: 1rem 2rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    header h1 { margin: 0; font-size: 1.5rem; }
+    .controls {
+      display: flex;
+      gap: 0.5rem;
+      align-items: center;
+    }
+    .controls select, .controls button {
+      padding: 0.4rem 0.8rem;
+      border-radius: 4px;
+      border: 1px solid #ddd;
+      background: white;
+      cursor: pointer;
+    }
+    .controls button.primary {
+      background: #3498db;
+      color: white;
+      border-color: #3498db;
+    }
+    .controls button.primary:hover { background: #2980b9; }
+    main {
+      display: flex;
+      height: calc(100vh - 60px);
+    }
+    .sidebar {
+      width: 300px;
+      background: white;
+      border-right: 1px solid #ddd;
+      overflow-y: auto;
+      padding: 1rem;
+    }
+    .sidebar h2 { font-size: 1rem; margin-top: 0; }
+    .message-list { list-style: none; padding: 0; margin: 0; }
+    .message-list li {
+      padding: 0.5rem;
+      margin-bottom: 0.5rem;
+      background: #fafafa;
+      border: 1px solid #eee;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    .message-list li:hover { background: #eef; border-color: #3498db; }
+    .message-list li.selected { background: #d6eaff; border-color: #3498db; }
+    .msg-meta { font-size: 0.75rem; color: #666; margin-bottom: 0.25rem; }
+    .msg-text { font-size: 0.85rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .msg-kind { display: inline-block; padding: 0.1rem 0.4rem; border-radius: 3px; font-size: 0.7rem; text-transform: uppercase; }
+    .kind-prompt { background: #e8f5e9; color: #2e7d32; }
+    .kind-claim { background: #e3f2fd; color: #1565c0; }
+    .kind-critique { background: #fff3e0; color: #e65100; }
+    .kind-dm { background: #fce4ec; color: #c2185b; }
+    .kind-synthesis { background: #f3e5f5; color: #7b1fa2; }
+    .content-area {
+      flex: 1;
+      overflow: auto;
+      padding: 2rem;
+      background: #fafafa;
+    }
+    .tree-container { max-width: 900px; margin: 0 auto; }
+    .tree-node {
+      position: relative;
+      padding-left: 2rem;
+      margin-bottom: 1rem;
+    }
+    .tree-node::before {
+      content: '';
+      position: absolute;
+      left: 0.75rem;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      background: #ddd;
+    }
+    .tree-node:last-child::before { display: none; }
+    .node-card {
+      background: white;
+      border: 1px solid #ddd;
+      border-radius: 8px;
+      padding: 1rem;
+      position: relative;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.05);
+    }
+    .node-card.root { border-left: 4px solid #3498db; }
+    .node-card.reply { border-left: 4px solid #e74c3c; }
+    .node-header {
+      display: flex;
+      gap: 0.5rem;
+      align-items: center;
+      margin-bottom: 0.5rem;
+      flex-wrap: wrap;
+    }
+    .node-id { font-family: monospace; font-size: 0.8rem; color: #999; }
+    .node-round { background: #eee; padding: 0.1rem 0.4rem; border-radius: 3px; font-size: 0.75rem; }
+    .node-from { font-weight: 600; color: #2c3e50; }
+    .node-to { color: #666; font-size: 0.85rem; }
+    .node-time { color: #999; font-size: 0.75rem; margin-left: auto; }
+    .node-text { line-height: 1.6; white-space: pre-wrap; }
+    .node-children { margin-left: 1.5rem; border-left: 2px dashed #eee; padding-left: 1rem; }
+    .empty-state { text-align: center; color: #999; padding: 3rem; }
+    .legend { display: flex; gap: 1rem; flex-wrap: wrap; margin-bottom: 1rem; font-size: 0.8rem; }
+    .legend-item { display: flex; align-items: center; gap: 0.3rem; }
+    .legend-color { width: 12px; height: 12px; border-radius: 2px; }
+    .filter-bar { margin-bottom: 1rem; display: flex; gap: 0.5rem; flex-wrap: wrap; }
+    .filter-bar select { padding: 0.3rem 0.6rem; border: 1px solid #ddd; border-radius: 4px; }
+    @media (max-width: 768px) {
+      main { flex-direction: column; }
+      .sidebar { width: 100%; max-height: 300px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>🌱 Embryo Hub — Визуализатор дерева сообщений</h1>
+    <div class="controls">
+      <select id="topicFilter">
+        <option value="">Все топики</option>
+      </select>
+      <button class="primary" id="refreshBtn">🔄 Обновить</button>
+    </div>
+  </header>
+  <main>
+    <aside class="sidebar">
+      <h2>Список сообщений</h2>
+      <div class="filter-bar">
+        <select id="kindFilter"><option value="">Все типы</option></select>
+        <select id="statusFilter"><option value="">Все статусы</option></select>
+        <select id="fromFilter"><option value="">Все авторы</option></select>
+      </div>
+      <ul class="message-list" id="messageList"></ul>
+    </aside>
+    <section class="content-area">
+      <div class="tree-container" id="treeContainer">
+        <div class="empty-state">Выберите сообщение слева, чтобы увидеть его ветку</div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const API_BASE = 'http://127.0.0.1:3000';
+    let allMessages = [];
+    let selectedId = null;
+
+    const kindLabels = {
+      prompt: 'Промпт',
+      claim: 'Позиция',
+      critique: 'Возражение',
+      dm: 'ЛС',
+      synthesis: 'Синтез'
+    };
+    const kindColors = {
+      prompt: '#2e7d32',
+      claim: '#1565c0',
+      critique: '#e65100',
+      dm: '#c2185b',
+      synthesis: '#7b1fa2'
+    };
+
+    async function fetchMessages() {
+      try {
+        const res = await fetch(`${API_BASE}/messages`);
+        const data = await res.json();
+        allMessages = data.messages || [];
+        renderMessageList();
+        populateFilters();
+      } catch (err) {
+        console.error('Ошибка загрузки:', err);
+        document.getElementById('messageList').innerHTML = '<li style="color:red">Ошибка загрузки. Сервер запущен?</li>';
+      }
+    }
+
+    function populateFilters() {
+      const topics = [...new Set(allMessages.map(m => m.topic).filter(Boolean))];
+      const kinds = [...new Set(allMessages.map(m => m.kind).filter(Boolean))];
+      const statuses = [...new Set(allMessages.map(m => m.status).filter(Boolean))];
+      const froms = [...new Set(allMessages.map(m => m.from).filter(Boolean))];
+
+      const topicSel = document.getElementById('topicFilter');
+      topicSel.innerHTML = '<option value="">Все топики</option>' + topics.map(t => `<option value="${t}">${t}</option>`).join('');
+
+      const kindSel = document.getElementById('kindFilter');
+      kindSel.innerHTML = '<option value="">Все типы</option>' + kinds.map(k => `<option value="${k}">${kindLabels[k] || k}</option>`).join('');
+
+      const statusSel = document.getElementById('statusFilter');
+      statusSel.innerHTML = '<option value="">Все статусы</option>' + statuses.map(s => `<option value="${s}">${s}</option>`).join('');
+
+      const fromSel = document.getElementById('fromFilter');
+      fromSel.innerHTML = '<option value="">Все авторы</option>' + froms.map(f => `<option value="${f}">${f}</option>`).join('');
+    }
+
+    function getFilteredMessages() {
+      const topic = document.getElementById('topicFilter').value;
+      const kind = document.getElementById('kindFilter').value;
+      const status = document.getElementById('statusFilter').value;
+      const from = document.getElementById('fromFilter').value;
+
+      return allMessages.filter(m => {
+        if (topic && m.topic !== topic) return false;
+        if (kind && m.kind !== kind) return false;
+        if (status && m.status !== status) return false;
+        if (from && m.from !== from) return false;
+        return true;
+      });
+    }
+
+    function renderMessageList() {
+      const list = document.getElementById('messageList');
+      const filtered = getFilteredMessages();
+
+      if (filtered.length === 0) {
+        list.innerHTML = '<li class="empty-state">Нет сообщений</li>';
+        return;
+      }
+
+      list.innerHTML = filtered.map(m => `
+        <li data-id="${m.id}" class="${selectedId === m.id ? 'selected' : ''}">
+          <div class="msg-meta">
+            <span class="msg-kind kind-${m.kind}">${kindLabels[m.kind] || m.kind}</span>
+            ${m.topic ? ` · ${m.topic}` : ''}
+            · Round ${m.round}
+            · ${m.from} → ${m.to}
+          </div>
+          <div class="msg-text">${escapeHtml(m.text)}</div>
+        </li>
+      `).join('');
+
+      list.querySelectorAll('li[data-id]').forEach(li => {
+        li.addEventListener('click', () => selectMessage(li.dataset.id));
+      });
+    }
+
+    function selectMessage(id) {
+      selectedId = id;
+      document.querySelectorAll('#messageList li').forEach(li => {
+        li.classList.toggle('selected', li.dataset.id === id);
+      });
+      renderTree(id);
+    }
+
+    async function renderTree(rootId) {
+      const container = document.getElementById('treeContainer');
+      container.innerHTML = '<div class="empty-state">Загрузка...</div>';
+
+      try {
+        const res = await fetch(`${API_BASE}/thread/${encodeURIComponent(rootId)}`);
+        const data = await res.json();
+
+        if (data.error) {
+          container.innerHTML = `<div class="empty-state" style="color:red">${data.error}</div>`;
+          return;
+        }
+
+        const chain = data.root_to_node || [];
+        const replies = data.replies || [];
+
+        container.innerHTML = renderNodeChain(chain, replies);
+      } catch (err) {
+        console.error('Ошибка загрузки ветки:', err);
+        container.innerHTML = '<div class="empty-state" style="color:red">Ошибка загрузки ветки</div>';
+      }
+    }
+
+    function renderNodeChain(chain, replies) {
+      if (chain.length === 0) return '<div class="empty-state">Пустая ветка</div>';
+
+      let html = '<div class="legend">';
+      Object.entries(kindLabels).forEach(([k, label]) => {
+        html += `<span class="legend-item"><span class="legend-color" style="background:${kindColors[k]}"></span>${label}</span>`;
+      });
+      html += '</div>';
+
+      chain.forEach((msg, idx) => {
+        const isLast = idx === chain.length - 1;
+        html += renderNode(msg, isLast ? replies : [], idx === 0);
+      });
+
+      return html;
+    }
+
+    function renderNode(msg, children, isRoot) {
+      let html = `<div class="tree-node">`;
+      html += `<div class="node-card ${isRoot ? 'root' : 'reply'}">`;
+      html += `<div class="node-header">`;
+      html += `<span class="node-id">${escapeHtml(msg.id)}</span>`;
+      html += `<span class="node-round">Round ${msg.round}</span>`;
+      html += `<span class="msg-kind kind-${msg.kind}">${kindLabels[msg.kind] || msg.kind}</span>`;
+      html += `<span class="node-from">${escapeHtml(msg.from)}</span>`;
+      html += `<span class="node-to">→ ${escapeHtml(msg.to)}</span>`;
+      html += `<span class="node-time">${formatTime(msg.created_at)}</span>`;
+      html += `</div>`;
+      html += `<div class="node-text">${escapeHtml(msg.text)}</div>`;
+      html += `</div>`;
+
+      if (children.length > 0) {
+        html += `<div class="node-children">`;
+        children.forEach((child, i) => {
+          html += renderNode(child, [], false);
+        });
+        html += `</div>`;
+      }
+
+      html += `</div>`;
+      return html;
+    }
+
+    function formatTime(iso) {
+      try {
+        const d = new Date(iso);
+        return d.toLocaleString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit', day: '2-digit', month: '2-digit' });
+      } catch { return iso; }
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    // Event listeners
+    document.getElementById('refreshBtn').addEventListener('click', fetchMessages);
+    ['topicFilter', 'kindFilter', 'statusFilter', 'fromFilter'].forEach(id => {
+      document.getElementById(id).addEventListener('change', renderMessageList);
+    });
+
+    // Initial load
+    fetchMessages();
+  </script>
+</body>
+</html>

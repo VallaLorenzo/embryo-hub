@@ -1,0 +1,10 @@
+{
+  "name": "embryo-hub",
+  "version": "1.0.0",
+  "description": "Embryo Hub - Message tree visualization",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "type": "commonjs"
+}

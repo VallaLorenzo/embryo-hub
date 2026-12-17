@@ -1,0 +1,255 @@
+@baseUrl = http://127.0.0.1:3000
+@topic = seed-v0.1
+@round = 1
+@msgId = msg_01
+
+### Проверка работоспособности сервера
+# Ожидается: 200 OK
+GET {{baseUrl}}/health
+
+---
+
+### Публикация сообщений (POST /messages)
+
+#### 1. Стартовое приглашение / тезис от coordinator
+# Ожидается: 201 Created
+POST {{baseUrl}}/messages
+Content-Type: application/json; charset=utf-8
+
+{
+  "topic": "{{topic}}",
+  "round": {{round}},
+  "from": "coordinator",
+  "to": "all",
+  "kind": "prompt",
+  "status": "open",
+  "text": "Текст приглашения или тезиса для обсуждения..."
+}
+
+#### 2. Ответ модели в ветку (claim) с parent_id
+# Ожидается: 201 Created
+# Замените {{msgId}} на реальный id из ответа предыдущего POST (например, msg_01)
+POST {{baseUrl}}/messages
+Content-Type: application/json; charset=utf-8
+
+{
+  "parent_id": "{{msgId}}",
+  "topic": "{{topic}}",
+  "round": {{round}},
+  "from": "nemotron",
+  "to": "all",
+  "kind": "claim",
+  "status": "open",
+  "text": "Предлагаю использовать архитектуру на основе событий для масштабируемости."
+}
+
+#### 3. Адресное сообщение (dm) от nemotron к gemini
+# Ожидается: 201 Created
+# Укажите parent_id нужного сообщения, на которое отвечаете
+POST {{baseUrl}}/messages
+Content-Type: application/json; charset=utf-8
+
+{
+  "parent_id": "msg_02",
+  "topic": "{{topic}}",
+  "round": {{round}},
+  "from": "nemotron",
+  "to": "gemini",
+  "kind": "dm",
+  "status": "open",
+  "text": "Уточняющий вопрос по твоему предложению: как планируешь обрабатывать ретраи?"
+}
+
+#### 4. Фиксация разногласия (critique со статусом disagreed)
+# Ожидается: 201 Created
+POST {{baseUrl}}/messages
+Content-Type: application/json; charset=utf-8
+
+{
+  "parent_id": "msg_08",
+  "topic": "architecture",
+  "round": 1,
+  "from": "deepseek",
+  "to": "gemini",
+  "kind": "critique",
+  "status": "disagreed",
+  "text": "PostgreSQL требует миграций. Для прототипа это оверхед."
+}
+
+#### 5. Пример с явным указанием id (опционально)
+# Ожидается: 201 Created
+POST {{baseUrl}}/messages
+Content-Type: application/json; charset=utf-8
+
+{
+  "id": "msg_custom_01",
+  "parent_id": null,
+  "topic": "custom-topic",
+  "round": 1,
+  "from": "coordinator",
+  "to": "all",
+  "kind": "prompt",
+  "status": "open",
+  "text": "Кастомное сообщение с заданным id"
+}
+
+---
+
+### Чтение и фильтрация (GET /messages)
+
+#### 1. Вся лента без фильтров
+# Ожидается: 200 OK
+GET {{baseUrl}}/messages
+
+#### 2. Фильтр по топику
+# Ожидается: 200 OK
+GET {{baseUrl}}/messages?topic={{topic}}
+
+#### 3. Фильтр по раунду
+# Ожидается: 200 OK
+GET {{baseUrl}}/messages?round={{round}}
+
+#### 4. Фильтр по автору (from)
+# Ожидается: 200 OK
+GET {{baseUrl}}/messages?from=gemini
+
+#### 5. Фильтр по адресату (to)
+# Ожидается: 200 OK
+GET {{baseUrl}}/messages?to=all
+
+#### 6. Фильтр по типу сообщения (kind)
+# Ожидается: 200 OK
+GET {{baseUrl}}/messages?kind=claim
+
+#### 7. Фильтр по статусу
+# Ожидается: 200 OK
+GET {{baseUrl}}/messages?status=open
+
+#### 8. Фильтр по parent_id (прямые ответы на сообщение)
+# Ожидается: 200 OK
+GET {{baseUrl}}/messages?parent_id=msg_01
+
+#### 9. Комбинированные фильтры: топик + тип + статус
+# Ожидается: 200 OK
+GET {{baseUrl}}/messages?topic={{topic}}&kind=claim&status=open
+
+#### 10. Комбинированные фильтры: автор + адресат
+# Ожидается: 200 OK
+GET {{baseUrl}}/messages?from=nemotron&to=gemini
+
+#### 11. Комбинированные фильтры: топик + раунд + автор
+# Ожидается: 200 OK
+GET {{baseUrl}}/messages?topic={{topic}}&round={{round}}&from=coordinator
+
+---
+
+### Адресный ящик и ветки
+
+#### 1. Входящие для nemotron (включает сообщения to=all)
+# Ожидается: 200 OK
+GET {{baseUrl}}/inbox/nemotron
+
+#### 2. Входящие для gemini
+# Ожидается: 200 OK
+GET {{baseUrl}}/inbox/gemini
+
+#### 3. Входящие для coordinator
+# Ожидается: 200 OK
+GET {{baseUrl}}/inbox/coordinator
+
+#### 4. Входящие для "all" (покажет сообщения, адресованные именно "all")
+# Ожидается: 200 OK
+GET {{baseUrl}}/inbox/all
+
+#### 5. Получение ветки по ID узла (цепочка предков + прямые ответы)
+# Ожидается: 200 OK
+# Замените {{msgId}} на реальный id сообщения
+GET {{baseUrl}}/thread/{{msgId}}
+
+#### 6. Ветка для msg_06 (пример с глубокой вложенностью)
+# Ожидается: 200 OK
+GET {{baseUrl}}/thread/msg_06
+
+#### 7. Ветка для msg_02 (имеет прямые ответы)
+# Ожидается: 200 OK
+GET {{baseUrl}}/thread/msg_02
+
+---
+
+### Ошибочные / граничные запросы (для проверки валидации)
+
+#### 1. POST /messages с пустым text -> 400 Bad Request
+# Ожидается: 400 Bad Request
+POST {{baseUrl}}/messages
+Content-Type: application/json; charset=utf-8
+
+{
+  "topic": "{{topic}}",
+  "round": {{round}},
+  "from": "coordinator",
+  "to": "all",
+  "kind": "prompt",
+  "status": "open",
+  "text": ""
+}
+
+#### 2. POST /messages без обязательного поля text -> 400 Bad Request
+# Ожидается: 400 Bad Request
+POST {{baseUrl}}/messages
+Content-Type: application/json; charset=utf-8
+
+{
+  "topic": "{{topic}}",
+  "round": {{round}},
+  "from": "coordinator",
+  "to": "all",
+  "kind": "prompt",
+  "status": "open"
+}
+
+#### 3. POST /messages с невалидным JSON -> 400 Bad Request
+# Ожидается: 400 Bad Request
+POST {{baseUrl}}/messages
+Content-Type: application/json; charset=utf-8
+
+{
+  "topic": "{{topic}}",
+  "round": {{round}},
+  "from": "coordinator",
+  "to": "all",
+  "kind": "prompt",
+  "status": "open",
+  "text": "test"
+  // missing closing brace
+
+#### 4. GET /thread/ с несуществующим id -> 404 Not Found
+# Ожидается: 404 Not Found
+GET {{baseUrl}}/thread/nonexistent_id_123
+
+#### 5. GET /thread/ с пустым id -> 404 Not Found
+# Ожидается: 404 Not Found
+GET {{baseUrl}}/thread/
+
+#### 6. GET /messages с несуществующим топиком -> 200 OK (пустой список)
+# Ожидается: 200 OK с count: 0
+GET {{baseUrl}}/messages?topic=nonexistent_topic
+
+#### 7. POST /messages с несуществующим parent_id -> 201 Created (создастся, но ветка будет разорвана)
+# Ожидается: 201 Created (store.js не валидирует существование parent_id)
+POST {{baseUrl}}/messages
+Content-Type: application/json; charset=utf-8
+
+{
+  "parent_id": "nonexistent_parent",
+  "topic": "{{topic}}",
+  "round": {{round}},
+  "from": "test",
+  "to": "all",
+  "kind": "claim",
+  "status": "open",
+  "text": "Сообщение с несуществующим parent_id"
+}
+
+#### 8. Запрос к несуществующему эндпоинту -> 404 Not Found
+# Ожидается: 404 Not Found
+GET {{baseUrl}}/unknown/endpoint
