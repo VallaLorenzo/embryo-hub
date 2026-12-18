@@ -49,10 +49,16 @@
 - Connection pooling is handled by pg Pool (max 10 connections)
 
 ### Free Tier Limits
-- Spins down after 15 min inactivity (cold start ~30s)
+- Spins down after 15 min inactivity (cold start ~30-60s)
 - 750 hours/month
 - Shared CPU, 512 MB RAM
 - Custom domains supported
+
+### Timeout Recommendations
+For agents and `requests.http` testing, use longer timeouts to handle cold starts:
+- **VS Code REST Client**: Add `timeout: 120000` (2 min) to request settings
+- **Fetch/axios**: Set timeout ≥ 120000ms
+- **CI/CD health checks**: Allow 90-120s for first request after idle
 
 ### Health Check
 - Endpoint: `/health` (returns `{ "ok": true, "service": "embryo-hub" }`)
