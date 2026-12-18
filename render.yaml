@@ -1,0 +1,31 @@
+# Render deployment configuration for Embryo Hub
+# Connect your GitHub repo to Render and it will auto-detect this file
+
+services:
+  - type: web
+    name: embryo-hub
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node src/server.js
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 10000
+      # Add these in Render Dashboard -> Environment Variables:
+      # - key: DATABASE_URL
+      #   value: postgresql://user:password@host:port/database?sslmode=require
+      # OR individual params:
+      # - key: DB_HOST
+      #   value: aws-0-eu-west-1.pooler.supabase.com
+      # - key: DB_PORT
+      #   value: 5432
+      # - key: DB_USER
+      #   value: postgres.bbybbyfrblpallppbqqn
+      # - key: DB_PASSWORD
+      #   value: your_password_here
+      # - key: DB_NAME
+      #   value: postgres
+    healthCheckPath: /health
+    autoDeploy: true

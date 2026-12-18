@@ -1,15 +1,34 @@
 const { Pool } = require('pg');
 
-const pool = new Pool({
-  host: 'aws-0-eu-west-1.pooler.supabase.com',
-  port: 5432,
-  user: 'postgres.bbybbyfrblpallppbqqn',
-  password: '#2PqYH6f3Y?3vcQ',
-  database: 'postgres',
-  ssl: { rejectUnauthorized: false },
-  max: 10,
-  idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 10000,
+// Use DATABASE_URL from environment variables (for Render deployment)
+// Falls back to individual env vars for local development
+const connectionString = process.env.DATABASE_URL;
+
+const pool = new Pool(
+  connectionString
+    ? {
+        connectionString,
+        ssl: { rejectUnauthorized: false },
+        max: 10,
+        idleTimeoutMillis: 30000,
+        connectionTimeoutMillis: 10000,
+      }
+    : {
+        host: process.env.DB_HOST || 'aws-0-eu-west-1.pooler.supabase.com',
+        port: parseInt(process.env.DB_PORT || '5432'),
+        user: process.env.DB_USER || 'postgres.bbybbyfrblpallppbqqn',
+        password: process.env.DB_PASSWORD || '#2PqYH6f3Y?3vcQ',
+        database: process.env.DB_NAME || 'postgres',
+        ssl: { rejectUnauthorized: false },
+        max: 10,
+        idleTimeoutMillis: 30000,
+        connectionTimeoutMillis: 10000,
+      }
+);
+
+// Handle pool errors
+pool.on('error', (err) => {
+  console.error('Unexpected pool error:', err);
 });
 
 const crypto = require('crypto');
