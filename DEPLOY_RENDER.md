@@ -20,14 +20,14 @@
    
    **Option A: DATABASE_URL (recommended)**
    ```
-   DATABASE_URL=postgresql://postgres.bbybbyfrblpallppbqqn:YOUR_PASSWORD@aws-0-eu-west-1.pooler.supabase.com:5432/postgres?sslmode=require
+   DATABASE_URL=postgresql://REDACTED_USER:YOUR_PASSWORD@aws-0-eu-west-1.pooler.supabase.com:5432/postgres?sslmode=require
    ```
    
    **Option B: Individual params**
    ```
    DB_HOST=aws-0-eu-west-1.pooler.supabase.com
    DB_PORT=5432
-   DB_USER=postgres.bbybbyfrblpallppbqqn
+   DB_USER=REDACTED_USER
    DB_PASSWORD=your_password_here
    DB_NAME=postgres
    NODE_ENV=production
