@@ -8,6 +8,7 @@ const store = require('./store-supabase');
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
+const API_KEY = process.env.HUB_API_KEY || '';
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -63,7 +64,6 @@ function readBody(req) {
     req.on('end', () => {
       if (size > MAX_BODY) return reject(new Error('Body too large'));
       try {
-        // Склеиваем байты до декодирования, чтобы не портить кириллицу
         const body = Buffer.concat(chunks).toString('utf8');
         resolve(body ? JSON.parse(body) : {});
       } catch (err) {
@@ -74,11 +74,29 @@ function readBody(req) {
   });
 }
 
+// Check API key from Authorization header or query parameter
+function checkApiKey(req, searchParams) {
+  if (!API_KEY) return true; // No key configured = open access (dev mode)
+  
+  // Check Authorization: Bearer <key>
+  const auth = req.headers['authorization'];
+  if (auth && auth.startsWith('Bearer ')) {
+    const providedKey = auth.slice(7).trim();
+    if (providedKey === API_KEY) return true;
+  }
+  
+  // Check ?api_key= query parameter
+  const queryKey = searchParams.get('api_key');
+  if (queryKey && queryKey === API_KEY) return true;
+  
+  return false;
+}
+
 const server = http.createServer(async (req, res) => {
   // CORS headers for external access
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
   if (req.method === 'OPTIONS') {
     return sendJson(res, 200, {});
@@ -97,9 +115,14 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
-    // 1. Проверка работоспособности
+    // 1. Проверка работоспособности (public)
     if (req.method === 'GET' && pathname === '/health') {
       return sendJson(res, 200, { ok: true, service: 'embryo-hub' });
+    }
+
+    // API key required for all other endpoints
+    if (!checkApiKey(req, searchParams)) {
+      return sendJson(res, 401, { error: 'Unauthorized: valid API key required' });
     }
 
     // 2. Добавление сообщения
@@ -145,4 +168,9 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`Embryo Hub listening on http://0.0.0.0:${PORT}`);
+  if (API_KEY) {
+    console.log('🔐 API key authentication enabled');
+  } else {
+    console.log('⚠️  No HUB_API_KEY set - running in open mode (dev)');
+  }
 });
