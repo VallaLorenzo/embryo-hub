@@ -1,4 +1,7 @@
 @baseUrl = http://127.0.0.1:3000
+# For Render deployment (free tier cold starts ~30-60s):
+# @baseUrl = https://embryo-hub.onrender.com
+# @timeout = 120000  # 2 minutes for cold starts
 @topic = seed-v0.1
 @round = 1
 @msgId = msg_01
