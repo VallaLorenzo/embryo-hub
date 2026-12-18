@@ -6,11 +6,11 @@ const path = require('path');
 const { Pool } = require('pg');
 
 const pool = new Pool({
-  host: 'aws-0-eu-west-1.pooler.supabase.com',
-  port: 5432,
-  user: 'REDACTED_USER',
-  password: 'REDACTED_PASSWORD',
-  database: 'postgres',
+  host: process.env.DB_HOST || 'aws-0-eu-west-1.pooler.supabase.com',
+  port: parseInt(process.env.DB_PORT || '5432', 10),
+  user: process.env.DB_USER,
+  password: process.env.DB_PASSWORD,
+  database: process.env.DB_NAME || 'postgres',
   ssl: { rejectUnauthorized: false },
 });
 

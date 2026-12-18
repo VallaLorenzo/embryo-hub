@@ -25,11 +25,11 @@ if (connectionString) {
   };
 } else {
   poolConfig = {
-    host: process.env.DB_HOST || 'aws-0-eu-west-1.pooler.supabase.com',
+    host: process.env.DB_HOST,
     port: parseInt(process.env.DB_PORT || '5432'),
-    user: process.env.DB_USER || 'REDACTED_USER',
-    password: process.env.DB_PASSWORD || 'REDACTED_PASSWORD',
-    database: process.env.DB_NAME || 'postgres',
+    user: process.env.DB_USER,
+    password: process.env.DB_PASSWORD,
+    database: process.env.DB_NAME,
     ssl: { rejectUnauthorized: false },
     max: 10,
     idleTimeoutMillis: 30000,
