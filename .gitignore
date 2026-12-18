@@ -32,3 +32,5 @@ Thumbs.db
 # Test scripts with credentials
 scripts/test-supabase.js
 scripts/import-doc.js
+scripts/setup-supabase.js
+scripts/migrate-to-supabase.js
