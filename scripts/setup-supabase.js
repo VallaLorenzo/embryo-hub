@@ -1,0 +1,74 @@
+// Setup Supabase database schema for Embryo Hub
+// Run: node scripts/setup-supabase.js
+
+const { Client } = require('pg');
+
+const config = {
+  host: 'aws-0-eu-west-1.pooler.supabase.com',
+  port: 5432,
+  user: 'postgres.bbybbyfrblpallppbqqn',
+  password: '#2PqYH6f3Y?3vcQ',
+  database: 'postgres',
+  ssl: { rejectUnauthorized: false },
+  connectionTimeoutMillis: 10000,
+};
+
+async function setup() {
+  const client = new Client(config);
+  
+  console.log('🔌 Connecting to Supabase...');
+  await client.connect();
+  console.log('✅ Connected');
+  
+  try {
+    // Create messages table
+    console.log('\n📝 Creating messages table...');
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS messages (
+        id VARCHAR(64) PRIMARY KEY,
+        parent_id VARCHAR(64) REFERENCES messages(id),
+        topic VARCHAR(128) NOT NULL DEFAULT 'general',
+        round INTEGER NOT NULL DEFAULT 1,
+        from_agent VARCHAR(64) NOT NULL DEFAULT 'coordinator',
+        to_agent VARCHAR(64) NOT NULL DEFAULT 'all',
+        kind VARCHAR(32) NOT NULL DEFAULT 'claim',
+        status VARCHAR(32) NOT NULL DEFAULT 'open',
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        text TEXT NOT NULL
+      )
+    `);
+    console.log('✅ Messages table created');
+    
+    // Create indexes
+    console.log('\n📊 Creating indexes...');
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_messages_topic ON messages(topic)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_messages_parent ON messages(parent_id)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_messages_from ON messages(from_agent)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_messages_to ON messages(to_agent)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_messages_kind ON messages(kind)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_messages_status ON messages(status)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_messages_round ON messages(round)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at)`);
+    console.log('✅ Indexes created');
+    
+    // Verify
+    const result = await client.query(`
+      SELECT column_name, data_type, is_nullable, column_default
+      FROM information_schema.columns
+      WHERE table_name = 'messages'
+      ORDER BY ordinal_position
+    `);
+    console.log('\n📋 Table structure:');
+    console.table(result.rows);
+    
+    console.log('\n🎉 Database schema setup complete!');
+    
+  } catch (error) {
+    console.error('\n❌ Error:', error.message);
+    process.exit(1);
+  } finally {
+    await client.end();
+  }
+}
+
+setup();

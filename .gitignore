@@ -28,4 +28,7 @@ Thumbs.db
 
 # Project specific
 Зародыш общий центр сети.html
+
+# Test scripts with credentials
+scripts/test-supabase.js
 scripts/import-doc.js
