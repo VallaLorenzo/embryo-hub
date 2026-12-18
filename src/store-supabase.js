@@ -4,27 +4,40 @@ const { Pool } = require('pg');
 // Falls back to individual env vars for local development
 const connectionString = process.env.DATABASE_URL;
 
-const pool = new Pool(
-  connectionString
-    ? {
-        connectionString,
-        ssl: { rejectUnauthorized: false },
-        max: 10,
-        idleTimeoutMillis: 30000,
-        connectionTimeoutMillis: 10000,
-      }
-    : {
-        host: process.env.DB_HOST || 'aws-0-eu-west-1.pooler.supabase.com',
-        port: parseInt(process.env.DB_PORT || '5432'),
-        user: process.env.DB_USER || 'postgres.bbybbyfrblpallppbqqn',
-        password: process.env.DB_PASSWORD || '#2PqYH6f3Y?3vcQ',
-        database: process.env.DB_NAME || 'postgres',
-        ssl: { rejectUnauthorized: false },
-        max: 10,
-        idleTimeoutMillis: 30000,
-        connectionTimeoutMillis: 10000,
-      }
-);
+let poolConfig;
+
+if (connectionString) {
+  // Parse connection string to remove sslmode if present, we'll handle SSL explicitly
+  let parsedConnectionString = connectionString;
+  if (parsedConnectionString.includes('sslmode=')) {
+    // Remove sslmode from connection string to avoid conflict with explicit ssl config
+    parsedConnectionString = parsedConnectionString.replace(/[?&]sslmode=[^&]*/, '');
+    // Clean up any trailing ? or &
+    parsedConnectionString = parsedConnectionString.replace(/[?&]$/, '');
+  }
+  
+  poolConfig = {
+    connectionString: parsedConnectionString,
+    ssl: { rejectUnauthorized: false }, // Required for Supabase self-signed cert
+    max: 10,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 10000,
+  };
+} else {
+  poolConfig = {
+    host: process.env.DB_HOST || 'aws-0-eu-west-1.pooler.supabase.com',
+    port: parseInt(process.env.DB_PORT || '5432'),
+    user: process.env.DB_USER || 'postgres.bbybbyfrblpallppbqqn',
+    password: process.env.DB_PASSWORD || '#2PqYH6f3Y?3vcQ',
+    database: process.env.DB_NAME || 'postgres',
+    ssl: { rejectUnauthorized: false },
+    max: 10,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 10000,
+  };
+}
+
+const pool = new Pool(poolConfig);
 
 // Handle pool errors
 pool.on('error', (err) => {
