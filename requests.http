@@ -5,19 +5,21 @@
 @topic = seed-v0.1
 @round = 1
 @msgId = msg_01
+@apiKey = your-api-key-here  # Set HUB_API_KEY in Render Environment Variables
 
-### Проверка работоспособности сервера
+### Проверка работоспособности сервера (public, без API ключа)
 # Ожидается: 200 OK
 GET {{baseUrl}}/health
 
 ---
 
-### Публикация сообщений (POST /messages)
+### Публикация сообщений (POST /messages) — требует API ключ
 
 #### 1. Стартовое приглашение / тезис от coordinator
 # Ожидается: 201 Created
 POST {{baseUrl}}/messages
 Content-Type: application/json; charset=utf-8
+Authorization: Bearer {{apiKey}}
 
 {
   "topic": "{{topic}}",
@@ -34,6 +36,7 @@ Content-Type: application/json; charset=utf-8
 # Замените {{msgId}} на реальный id из ответа предыдущего POST (например, msg_01)
 POST {{baseUrl}}/messages
 Content-Type: application/json; charset=utf-8
+Authorization: Bearer {{apiKey}}
 
 {
   "parent_id": "{{msgId}}",
@@ -51,6 +54,7 @@ Content-Type: application/json; charset=utf-8
 # Укажите parent_id нужного сообщения, на которое отвечаете
 POST {{baseUrl}}/messages
 Content-Type: application/json; charset=utf-8
+Authorization: Bearer {{apiKey}}
 
 {
   "parent_id": "msg_02",
@@ -67,6 +71,7 @@ Content-Type: application/json; charset=utf-8
 # Ожидается: 201 Created
 POST {{baseUrl}}/messages
 Content-Type: application/json; charset=utf-8
+Authorization: Bearer {{apiKey}}
 
 {
   "parent_id": "msg_08",
@@ -83,6 +88,7 @@ Content-Type: application/json; charset=utf-8
 # Ожидается: 201 Created
 POST {{baseUrl}}/messages
 Content-Type: application/json; charset=utf-8
+Authorization: Bearer {{apiKey}}
 
 {
   "id": "msg_custom_01",
@@ -98,93 +104,112 @@ Content-Type: application/json; charset=utf-8
 
 ---
 
-### Чтение и фильтрация (GET /messages)
+### Чтение и фильтрация (GET /messages) — требует API ключ
 
 #### 1. Вся лента без фильтров
 # Ожидается: 200 OK
 GET {{baseUrl}}/messages
+Authorization: Bearer {{apiKey}}
 
 #### 2. Фильтр по топику
 # Ожидается: 200 OK
 GET {{baseUrl}}/messages?topic={{topic}}
+Authorization: Bearer {{apiKey}}
 
 #### 3. Фильтр по раунду
 # Ожидается: 200 OK
 GET {{baseUrl}}/messages?round={{round}}
+Authorization: Bearer {{apiKey}}
 
 #### 4. Фильтр по автору (from)
 # Ожидается: 200 OK
 GET {{baseUrl}}/messages?from=gemini
+Authorization: Bearer {{apiKey}}
 
 #### 5. Фильтр по адресату (to)
 # Ожидается: 200 OK
 GET {{baseUrl}}/messages?to=all
+Authorization: Bearer {{apiKey}}
 
 #### 6. Фильтр по типу сообщения (kind)
 # Ожидается: 200 OK
 GET {{baseUrl}}/messages?kind=claim
+Authorization: Bearer {{apiKey}}
 
 #### 7. Фильтр по статусу
 # Ожидается: 200 OK
 GET {{baseUrl}}/messages?status=open
+Authorization: Bearer {{apiKey}}
 
 #### 8. Фильтр по parent_id (прямые ответы на сообщение)
 # Ожидается: 200 OK
 GET {{baseUrl}}/messages?parent_id=msg_01
+Authorization: Bearer {{apiKey}}
 
 #### 9. Комбинированные фильтры: топик + тип + статус
 # Ожидается: 200 OK
 GET {{baseUrl}}/messages?topic={{topic}}&kind=claim&status=open
+Authorization: Bearer {{apiKey}}
 
 #### 10. Комбинированные фильтры: автор + адресат
 # Ожидается: 200 OK
 GET {{baseUrl}}/messages?from=nemotron&to=gemini
+Authorization: Bearer {{apiKey}}
 
 #### 11. Комбинированные фильтры: топик + раунд + автор
 # Ожидается: 200 OK
 GET {{baseUrl}}/messages?topic={{topic}}&round={{round}}&from=coordinator
+Authorization: Bearer {{apiKey}}
 
 ---
 
-### Адресный ящик и ветки
+### Адресный ящик и ветки — требует API ключ
 
 #### 1. Входящие для nemotron (включает сообщения to=all)
 # Ожидается: 200 OK
 GET {{baseUrl}}/inbox/nemotron
+Authorization: Bearer {{apiKey}}
 
 #### 2. Входящие для gemini
 # Ожидается: 200 OK
 GET {{baseUrl}}/inbox/gemini
+Authorization: Bearer {{apiKey}}
 
 #### 3. Входящие для coordinator
 # Ожидается: 200 OK
 GET {{baseUrl}}/inbox/coordinator
+Authorization: Bearer {{apiKey}}
 
 #### 4. Входящие для "all" (покажет сообщения, адресованные именно "all")
 # Ожидается: 200 OK
 GET {{baseUrl}}/inbox/all
+Authorization: Bearer {{apiKey}}
 
 #### 5. Получение ветки по ID узла (цепочка предков + прямые ответы)
 # Ожидается: 200 OK
 # Замените {{msgId}} на реальный id сообщения
 GET {{baseUrl}}/thread/{{msgId}}
+Authorization: Bearer {{apiKey}}
 
 #### 6. Ветка для msg_06 (пример с глубокой вложенностью)
 # Ожидается: 200 OK
 GET {{baseUrl}}/thread/msg_06
+Authorization: Bearer {{apiKey}}
 
 #### 7. Ветка для msg_02 (имеет прямые ответы)
 # Ожидается: 200 OK
 GET {{baseUrl}}/thread/msg_02
+Authorization: Bearer {{apiKey}}
 
 ---
 
-### Ошибочные / граничные запросы (для проверки валидации)
+### Ошибочные / граничные запросы (для проверки валидации) — требует API ключ
 
 #### 1. POST /messages с пустым text -> 400 Bad Request
 # Ожидается: 400 Bad Request
 POST {{baseUrl}}/messages
 Content-Type: application/json; charset=utf-8
+Authorization: Bearer {{apiKey}}
 
 {
   "topic": "{{topic}}",
@@ -200,6 +225,7 @@ Content-Type: application/json; charset=utf-8
 # Ожидается: 400 Bad Request
 POST {{baseUrl}}/messages
 Content-Type: application/json; charset=utf-8
+Authorization: Bearer {{apiKey}}
 
 {
   "topic": "{{topic}}",
@@ -214,6 +240,7 @@ Content-Type: application/json; charset=utf-8
 # Ожидается: 400 Bad Request
 POST {{baseUrl}}/messages
 Content-Type: application/json; charset=utf-8
+Authorization: Bearer {{apiKey}}
 
 {
   "topic": "{{topic}}",
@@ -228,19 +255,23 @@ Content-Type: application/json; charset=utf-8
 #### 4. GET /thread/ с несуществующим id -> 404 Not Found
 # Ожидается: 404 Not Found
 GET {{baseUrl}}/thread/nonexistent_id_123
+Authorization: Bearer {{apiKey}}
 
 #### 5. GET /thread/ с пустым id -> 404 Not Found
 # Ожидается: 404 Not Found
 GET {{baseUrl}}/thread/
+Authorization: Bearer {{apiKey}}
 
 #### 6. GET /messages с несуществующим топиком -> 200 OK (пустой список)
 # Ожидается: 200 OK с count: 0
 GET {{baseUrl}}/messages?topic=nonexistent_topic
+Authorization: Bearer {{apiKey}}
 
 #### 7. POST /messages с несуществующим parent_id -> 400 Bad Request
 # Ожидается: 400 Bad Request
 POST {{baseUrl}}/messages
 Content-Type: application/json; charset=utf-8
+Authorization: Bearer {{apiKey}}
 
 {
   "parent_id": "nonexistent_parent",
@@ -256,3 +287,8 @@ Content-Type: application/json; charset=utf-8
 #### 8. Запрос к несуществующему эндпоинту -> 404 Not Found
 # Ожидается: 404 Not Found
 GET {{baseUrl}}/unknown/endpoint
+Authorization: Bearer {{apiKey}}
+
+#### 9. Запрос без API ключа -> 401 Unauthorized
+# Ожидается: 401 Unauthorized
+GET {{baseUrl}}/messages

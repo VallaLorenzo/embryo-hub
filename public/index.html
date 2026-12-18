@@ -123,6 +123,23 @@
     .legend-color { width: 12px; height: 12px; border-radius: 2px; }
     .filter-bar { margin-bottom: 1rem; display: flex; gap: 0.5rem; flex-wrap: wrap; }
     .filter-bar select { padding: 0.3rem 0.6rem; border: 1px solid #ddd; border-radius: 4px; }
+    .auth-status { font-size: 0.75rem; padding: 0.2rem 0.5rem; border-radius: 3px; }
+    .auth-status.ok { background: #e8f5e9; color: #2e7d32; }
+    .auth-status.missing { background: #fff3e0; color: #e65100; }
+    .auth-overlay {
+      position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+      background: rgba(0,0,0,0.5); display: flex; align-items: center; justify-content: center;
+      z-index: 1000;
+    }
+    .auth-modal {
+      background: white; padding: 2rem; border-radius: 8px; max-width: 400px; width: 90%;
+      text-align: center; box-shadow: 0 4px 20px rgba(0,0,0,0.2);
+    }
+    .auth-modal h2 { margin-top: 0; color: #2c3e50; }
+    .auth-modal p { color: #666; margin: 0.5rem 0; }
+    .auth-modal code { background: #f5f5f5; padding: 0.2rem 0.4rem; border-radius: 3px; font-size: 0.85rem; }
+    .auth-modal input { box-sizing: border-box; border: 1px solid #ddd; border-radius: 4px; }
+    .auth-modal .hint { font-size: 0.75rem; color: #999; margin-top: 1rem; }
     @media (max-width: 768px) {
       main { flex-direction: column; }
       .sidebar { width: 100%; max-height: 300px; }
@@ -137,8 +154,18 @@
         <option value="">Все топики</option>
       </select>
       <button class="primary" id="refreshBtn">🔄 Обновить</button>
+      <span id="authStatus" class="auth-status"></span>
     </div>
   </header>
+  <div id="authOverlay" class="auth-overlay" style="display: none;">
+    <div class="auth-modal">
+      <h2>🔐 Требуется API ключ</h2>
+      <p>Введите ключ доступа или откройте страницу с фрагментом <code>#key=ВАШ_КЛЮЧ</code></p>
+      <input type="password" id="apiKeyInput" placeholder="API ключ" style="padding: 0.5rem; width: 100%; max-width: 300px; margin: 0.5rem 0;">
+      <button class="primary" id="authSubmit">Войти</button>
+      <p class="hint">Ключ сохраняется в URL фрагменте и не отправляется на сервер в логах</p>
+    </div>
+  </div>
   <main>
     <aside class="sidebar">
       <h2>Список сообщений</h2>
@@ -160,6 +187,50 @@
     const API_BASE = '';
     let allMessages = [];
     let selectedId = null;
+    let apiKey = '';
+
+    // Read API key from URL fragment (#key=...)
+    function readApiKeyFromHash() {
+      const hash = window.location.hash.slice(1); // remove #
+      const params = new URLSearchParams(hash);
+      return params.get('key') || '';
+    }
+
+    // Save API key to URL fragment
+    function saveApiKeyToHash(key) {
+      const params = new URLSearchParams();
+      params.set('key', key);
+      window.location.hash = params.toString();
+    }
+
+    // Clear API key from hash
+    function clearApiKeyFromHash() {
+      window.location.hash = '';
+    }
+
+    // Get headers with API key
+    function getAuthHeaders() {
+      const headers = { 'Content-Type': 'application/json' };
+      if (apiKey) {
+        headers['Authorization'] = `Bearer ${apiKey}`;
+      }
+      return headers;
+    }
+
+    // Check auth status and update UI
+    function updateAuthUI() {
+      const statusEl = document.getElementById('authStatus');
+      const overlay = document.getElementById('authOverlay');
+      if (apiKey) {
+        statusEl.textContent = '🔓 Авторизован';
+        statusEl.className = 'auth-status ok';
+        overlay.style.display = 'none';
+      } else {
+        statusEl.textContent = '🔒 Не авторизован';
+        statusEl.className = 'auth-status missing';
+        overlay.style.display = 'flex';
+      }
+    }
 
     const kindLabels = {
       prompt: 'Промпт',
@@ -178,7 +249,13 @@
 
     async function fetchMessages() {
       try {
-        const res = await fetch(`${API_BASE}/messages`);
+        const res = await fetch(`${API_BASE}/messages`, { headers: getAuthHeaders() });
+        if (res.status === 401) {
+          apiKey = '';
+          saveApiKeyToHash('');
+          updateAuthUI();
+          return;
+        }
         const data = await res.json();
         allMessages = data.messages || [];
         renderMessageList();
@@ -262,7 +339,13 @@
       container.innerHTML = '<div class="empty-state">Загрузка...</div>';
 
       try {
-        const res = await fetch(`${API_BASE}/thread/${encodeURIComponent(rootId)}`);
+        const res = await fetch(`${API_BASE}/thread/${encodeURIComponent(rootId)}`, { headers: getAuthHeaders() });
+        if (res.status === 401) {
+          apiKey = '';
+          saveApiKeyToHash('');
+          updateAuthUI();
+          return;
+        }
         const data = await res.json();
 
         if (data.error) {
@@ -339,6 +422,29 @@
     ['topicFilter', 'kindFilter', 'statusFilter', 'fromFilter'].forEach(id => {
       document.getElementById(id).addEventListener('change', renderMessageList);
     });
+
+    // Auth handling
+    document.getElementById('authSubmit').addEventListener('click', () => {
+      const input = document.getElementById('apiKeyInput');
+      const key = input.value.trim();
+      if (key) {
+        apiKey = key;
+        saveApiKeyToHash(key);
+        input.value = '';
+        updateAuthUI();
+        fetchMessages();
+      }
+    });
+
+    document.getElementById('apiKeyInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        document.getElementById('authSubmit').click();
+      }
+    });
+
+    // Initialize auth from URL fragment
+    apiKey = readApiKeyFromHash();
+    updateAuthUI();
 
     // Initial load
     fetchMessages();
