@@ -13,7 +13,7 @@
    - **Name**: `embryo-hub` (or your choice)
    - **Runtime**: `Node`
    - **Build Command**: `npm install`
-   - **Start Command**: `node src/server.js`
+   - **Start Command**: `npm start`
    - **Plan**: `Free`
 
 5. **Add Environment Variables** (in Render Dashboard → Environment):
