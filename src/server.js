@@ -251,16 +251,28 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Embryo Hub listening on http://0.0.0.0:${PORT}`);
-  if (API_KEY) {
-    console.log('🔐 API key authentication enabled');
-  } else {
-    console.log('⚠️  No HUB_API_KEY set - running in open mode (dev)');
+async function start() {
+  try {
+    await store.ensureSchema();
+    console.log('✅ Database schema ready');
+  } catch (err) {
+    console.error('⚠️  Database schema initialization failed:', err.message);
+    console.error('⚠️  Schema will be retried on the first database request');
   }
-  if (COORDINATOR_API_KEY) {
-    console.log('👮 Coordinator API key authentication enabled');
-  } else {
-    console.log('⚠️  No COORDINATOR_API_KEY set - coordinator endpoints return 503 (fail-closed)');
-  }
-});
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Embryo Hub listening on http://0.0.0.0:${PORT}`);
+    if (API_KEY) {
+      console.log('🔐 API key authentication enabled');
+    } else {
+      console.log('⚠️  No HUB_API_KEY set - running in open mode (dev)');
+    }
+    if (COORDINATOR_API_KEY) {
+      console.log('👮 Coordinator API key authentication enabled');
+    } else {
+      console.log('⚠️  No COORDINATOR_API_KEY set - coordinator endpoints return 503 (fail-closed)');
+    }
+  });
+}
+
+start();

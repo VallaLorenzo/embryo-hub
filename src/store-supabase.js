@@ -61,12 +61,67 @@ function mapRow(row) {
   };
 }
 
+// Ленивое, кэшированное инициализирование схемы БД.
+// DDL выполняется ровно один раз за жизненный цикл процесса;
+// при ошибке schemaPromise сбрасывается, чтобы следующий вызов повторил попытку.
+let schemaPromise = null;
+
+async function ensureSchema() {
+  if (schemaPromise) return schemaPromise;
+
+  schemaPromise = (async () => {
+    await pool.query(
+      `CREATE TABLE IF NOT EXISTS messages (
+        id VARCHAR(64) PRIMARY KEY,
+        parent_id VARCHAR(64) REFERENCES messages(id),
+        topic VARCHAR(128) NOT NULL DEFAULT 'general',
+        round INTEGER NOT NULL DEFAULT 1,
+        from_agent VARCHAR(64) NOT NULL DEFAULT 'coordinator',
+        to_agent VARCHAR(64) NOT NULL DEFAULT 'all',
+        kind VARCHAR(32) NOT NULL DEFAULT 'claim',
+        status VARCHAR(32) NOT NULL DEFAULT 'open',
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        text TEXT NOT NULL
+      )`
+    );
+
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_messages_topic ON messages(topic)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_messages_parent ON messages(parent_id)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_messages_from ON messages(from_agent)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_messages_to ON messages(to_agent)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_messages_kind ON messages(kind)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_messages_status ON messages(status)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_messages_round ON messages(round)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at)`);
+
+    await pool.query(
+      `CREATE TABLE IF NOT EXISTS coordinator_digests (
+        id VARCHAR(64) PRIMARY KEY,
+        model_hint VARCHAR(64),
+        payload_json JSONB,
+        source_cursor TEXT,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      )`
+    );
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_coordinator_digests_created ON coordinator_digests(created_at)`);
+  })();
+
+  schemaPromise.catch(err => {
+    schemaPromise = null;
+    throw err;
+  });
+
+  return schemaPromise;
+}
+
 async function readAll() {
+  await ensureSchema();
   const result = await pool.query('SELECT * FROM messages ORDER BY created_at ASC');
   return result.rows.map(mapRow);
 }
 
 async function appendMessage(payload) {
+  await ensureSchema();
   const msg = {
     id: payload.id || `msg_${crypto.randomBytes(4).toString('hex')}`,
     parent_id: payload.parent_id || null,
@@ -106,6 +161,7 @@ async function appendMessage(payload) {
 }
 
 async function getThread(targetId) {
+  await ensureSchema();
   const allResult = await pool.query('SELECT * FROM messages');
   const all = allResult.rows.map(mapRow);
   const byId = new Map(all.map(m => [m.id, m]));
@@ -128,6 +184,7 @@ async function getThread(targetId) {
 }
 
 async function filterMessages(filters) {
+  await ensureSchema();
   let query = 'SELECT * FROM messages WHERE 1=1';
   const params = [];
   let paramIndex = 1;
@@ -154,6 +211,7 @@ async function filterMessages(filters) {
 }
 
 async function getInbox(agent) {
+  await ensureSchema();
   const result = await pool.query(
     'SELECT * FROM messages WHERE to_agent = $1 OR to_agent = $2 ORDER BY created_at ASC',
     [agent, 'all']
@@ -162,6 +220,7 @@ async function getInbox(agent) {
 }
 
 async function getBootstrapState({ limit = 50 } = {}) {
+  await ensureSchema();
   const clamped = Math.min(Math.max(Number.parseInt(limit, 10) || 50, 1), 200);
 
   // Последние N событий/сообщений (срез для холодного старта)
@@ -211,6 +270,7 @@ async function getBootstrapState({ limit = 50 } = {}) {
 }
 
 async function appendCoordinatorDigest(payload) {
+  await ensureSchema();
   const id = payload.id || `digest_${crypto.randomBytes(4).toString('hex')}`;
   const model_hint = typeof payload.model_hint === 'string' ? payload.model_hint : null;
   const source_cursor = typeof payload.source_cursor === 'string' ? payload.source_cursor : null;
@@ -241,5 +301,6 @@ module.exports = {
   getInbox,
   getBootstrapState,
   appendCoordinatorDigest,
+  ensureSchema,
   pool
 };
