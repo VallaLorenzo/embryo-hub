@@ -161,9 +161,14 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 415, { error: 'Content-Type must be application/json' });
   }
 
-  const url = new URL(req.url, `http://${req.headers.host}`);
+  let url;
+  try {
+    url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  } catch {
+    return sendJson(res, 400, { error: 'Bad request URL' });
+  }
   const { pathname, searchParams } = url;
-
+  
   // Serve static files for GET requests to non-API paths
   if (req.method === 'GET' && !pathname.startsWith('/health') && !pathname.startsWith('/api') && !pathname.startsWith('/digests') && !pathname.startsWith('/mcp') && !pathname.startsWith('/messages') && !pathname.startsWith('/inbox/') && !pathname.startsWith('/thread/')) {
     return serveStatic(req, res);
