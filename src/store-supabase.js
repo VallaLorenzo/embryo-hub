@@ -161,4 +161,85 @@ async function getInbox(agent) {
   return result.rows.map(mapRow);
 }
 
-module.exports = { readAll, appendMessage, getThread, filterMessages, getInbox, pool };
+async function getBootstrapState({ limit = 50 } = {}) {
+  const clamped = Math.min(Math.max(Number.parseInt(limit, 10) || 50, 1), 200);
+
+  // Последние N событий/сообщений (срез для холодного старта)
+  const eventsResult = await pool.query(
+    'SELECT * FROM messages ORDER BY created_at DESC LIMIT $1',
+    [clamped]
+  );
+  const recent_events = eventsResult.rows.map(mapRow).reverse();
+
+  // Сводка по тредам: корень цепочки = id треда, кол-во сообщений, последняя активность
+  const threadsResult = await pool.query(`
+    WITH RECURSIVE thread_tree AS (
+      SELECT id, parent_id, id AS root_id, created_at
+      FROM messages
+      WHERE parent_id IS NULL
+      UNION ALL
+      SELECT m.id, m.parent_id, t.root_id, m.created_at
+      FROM messages m
+      JOIN thread_tree t ON m.parent_id = t.id
+    )
+    SELECT root_id AS id, COUNT(*)::int AS message_count, MAX(created_at) AS last_activity
+    FROM thread_tree
+    GROUP BY root_id
+    ORDER BY last_activity DESC NULLS LAST
+  `);
+  const threads_summary = threadsResult.rows.map(row => ({
+    id: row.id,
+    message_count: row.message_count,
+    last_activity: row.last_activity ? row.last_activity.toISOString() : null
+  }));
+
+  // Метаданные БД
+  const metaResult = await pool.query(
+    'SELECT COUNT(*)::int AS total, MAX(created_at) AS last_event_at FROM messages'
+  );
+  const meta = {
+    messages_total: metaResult.rows[0].total,
+    last_event_at: metaResult.rows[0].last_event_at ? metaResult.rows[0].last_event_at.toISOString() : null
+  };
+
+  return {
+    threads_summary,
+    recent_events,
+    generated_at: new Date().toISOString(),
+    meta
+  };
+}
+
+async function appendCoordinatorDigest(payload) {
+  const id = payload.id || `digest_${crypto.randomBytes(4).toString('hex')}`;
+  const model_hint = typeof payload.model_hint === 'string' ? payload.model_hint : null;
+  const source_cursor = typeof payload.source_cursor === 'string' ? payload.source_cursor : null;
+  const payload_json = payload.payload_json !== undefined ? payload.payload_json : payload;
+
+  const result = await pool.query(
+    `INSERT INTO coordinator_digests (id, model_hint, payload_json, source_cursor)
+     VALUES ($1, $2, $3, $4)
+     RETURNING id, model_hint, payload_json, source_cursor, created_at`,
+    [id, model_hint, JSON.stringify(payload_json), source_cursor]
+  );
+
+  const row = result.rows[0];
+  return {
+    id: row.id,
+    model_hint: row.model_hint,
+    payload_json: row.payload_json,
+    source_cursor: row.source_cursor,
+    created_at: row.created_at.toISOString()
+  };
+}
+
+module.exports = {
+  readAll,
+  appendMessage,
+  getThread,
+  filterMessages,
+  getInbox,
+  getBootstrapState,
+  appendCoordinatorDigest,
+  pool
+};

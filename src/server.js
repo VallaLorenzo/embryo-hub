@@ -9,6 +9,7 @@ const store = require('./store-supabase');
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const API_KEY = process.env.HUB_API_KEY || '';
+const COORDINATOR_API_KEY = process.env.COORDINATOR_API_KEY || '';
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -92,6 +93,58 @@ function checkApiKey(req, searchParams) {
   return false;
 }
 
+// Check coordinator API key (COORDINATOR_API_KEY, fail-closed: never falls back to HUB_API_KEY)
+// Returns { ok: true } or { ok: false, status, error }
+function checkCoordinatorKey(req, searchParams) {
+  if (!COORDINATOR_API_KEY) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'Coordinator endpoint is not configured: COORDINATOR_API_KEY is not set'
+    };
+  }
+
+  // Authorization: Bearer <key>
+  const auth = req.headers['authorization'];
+  if (auth && auth.startsWith('Bearer ')) {
+    const providedKey = auth.slice(7).trim();
+    if (providedKey === COORDINATOR_API_KEY) return { ok: true };
+  }
+
+  // ?api_key= query parameter
+  const queryKey = searchParams.get('api_key');
+  if (queryKey && queryKey === COORDINATOR_API_KEY) return { ok: true };
+
+  return { ok: false, status: 401, error: 'Unauthorized: valid coordinator API key required' };
+}
+
+function isCoordinatorRoute(pathname) {
+  return (
+    pathname === '/api/coordinator/bootstrap' ||
+    pathname === '/api/organs/coordinator/bundle' ||
+    pathname === '/api/coordinator/digest' ||
+    pathname.startsWith('/api/coordinator/')
+  );
+}
+
+function buildBootstrapPackage(state) {
+  return {
+    passport: {
+      role: 'coordinator',
+      version: 'v0.1-bootstrap',
+      purpose: 'Ориентация в состоянии процессов и фиксация рисков',
+      prohibitions: ['no_canon_mutation', 'no_thread_close']
+    },
+    instructions: 'Вы выступаете в роли координатора сети embryo-hub. Используйте срез состояния из поля state для ориентации в процессах: активные треды, последние события, метрики БД. Зафиксируйте риски, расхождения и незакрытые вопросы, предложите 1-3 конкретных следующих шага с привязкой к ID сообщений. Операции мутации канона и закрытия тредов для вашей роли запрещены (no_canon_mutation, no_thread_close). Отвечайте строго в формате output_contract, источниками указывайте ID сообщений из citations.',
+    state,
+    task: 'Опиши текущее состояние embryo-hub, выдели активные треды, незакрытые вопросы, расхождения и предложи 1-3 следующих шага с привязкой к ID.',
+    output_contract: {
+      format: 'json',
+      sections: ['summary', 'open_questions', 'conflicts', 'recommendations', 'citations']
+    }
+  };
+}
+
 const server = http.createServer(async (req, res) => {
   // CORS headers for external access
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -110,7 +163,7 @@ const server = http.createServer(async (req, res) => {
   const { pathname, searchParams } = url;
 
   // Serve static files for GET requests to non-API paths
-  if (req.method === 'GET' && !pathname.startsWith('/health') && !pathname.startsWith('/messages') && !pathname.startsWith('/inbox/') && !pathname.startsWith('/thread/')) {
+  if (req.method === 'GET' && !pathname.startsWith('/health') && !pathname.startsWith('/api') && !pathname.startsWith('/messages') && !pathname.startsWith('/inbox/') && !pathname.startsWith('/thread/')) {
     return serveStatic(req, res);
   }
 
@@ -118,6 +171,38 @@ const server = http.createServer(async (req, res) => {
     // 1. Проверка работоспособности (public)
     if (req.method === 'GET' && pathname === '/health') {
       return sendJson(res, 200, { ok: true, service: 'embryo-hub' });
+    }
+
+    // Coordinator endpoints: separate key (COORDINATOR_API_KEY), fail-closed,
+    // never fall back to HUB_API_KEY. Existing routes are untouched.
+    if (isCoordinatorRoute(pathname)) {
+      const auth = checkCoordinatorKey(req, searchParams);
+      if (!auth.ok) {
+        return sendJson(res, auth.status, { error: auth.error });
+      }
+
+      try {
+        // GET /api/coordinator/bootstrap  (alias: GET /api/organs/coordinator/bundle)
+        if (
+          req.method === 'GET' &&
+          (pathname === '/api/coordinator/bootstrap' || pathname === '/api/organs/coordinator/bundle')
+        ) {
+          const limit = searchParams.get('limit');
+          const state = await store.getBootstrapState({ limit });
+          return sendJson(res, 200, buildBootstrapPackage(state));
+        }
+
+        // POST /api/coordinator/digest
+        if (req.method === 'POST' && pathname === '/api/coordinator/digest') {
+          const body = await readBody(req);
+          const saved = await store.appendCoordinatorDigest(body);
+          return sendJson(res, 201, { ok: true, digest: saved });
+        }
+
+        return sendJson(res, 404, { error: 'Not found' });
+      } catch (err) {
+        return sendJson(res, 500, { error: err.message });
+      }
     }
 
     // API key required for all other endpoints
@@ -172,5 +257,10 @@ server.listen(PORT, '0.0.0.0', () => {
     console.log('🔐 API key authentication enabled');
   } else {
     console.log('⚠️  No HUB_API_KEY set - running in open mode (dev)');
+  }
+  if (COORDINATOR_API_KEY) {
+    console.log('👮 Coordinator API key authentication enabled');
+  } else {
+    console.log('⚠️  No COORDINATOR_API_KEY set - coordinator endpoints return 503 (fail-closed)');
   }
 });

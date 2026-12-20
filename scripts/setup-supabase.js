@@ -50,7 +50,21 @@ async function setup() {
     await client.query(`CREATE INDEX IF NOT EXISTS idx_messages_round ON messages(round)`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at)`);
     console.log('✅ Indexes created');
-    
+
+    // Create coordinator_digests table (coordinator slice reports, separate from raw events)
+    console.log('\n📝 Creating coordinator_digests table...');
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS coordinator_digests (
+        id VARCHAR(64) PRIMARY KEY,
+        model_hint VARCHAR(64),
+        payload_json JSONB,
+        source_cursor TEXT,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      )
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_coordinator_digests_created ON coordinator_digests(created_at)`);
+    console.log('✅ Coordinator digests table created');
+
     // Verify
     const result = await client.query(`
       SELECT column_name, data_type, is_nullable, column_default
