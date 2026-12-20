@@ -210,12 +210,19 @@ async function filterMessages(filters) {
   return result.rows.map(mapRow);
 }
 
-async function getInbox(agent) {
+async function getInbox(agent, { since } = {}) {
   await ensureSchema();
-  const result = await pool.query(
-    'SELECT * FROM messages WHERE to_agent = $1 OR to_agent = $2 ORDER BY created_at ASC',
-    [agent, 'all']
-  );
+  let query = 'SELECT * FROM messages WHERE to_agent = $1 OR to_agent = $2';
+  const params = [agent, 'all'];
+  if (since !== undefined) {
+    if (Number.isNaN(Date.parse(since))) {
+      throw new Error('Invalid since parameter: expected ISO-8601 date');
+    }
+    query += ' AND created_at > $3';
+    params.push(since);
+  }
+  query += ' ORDER BY created_at ASC';
+  const result = await pool.query(query, params);
   return result.rows.map(mapRow);
 }
 

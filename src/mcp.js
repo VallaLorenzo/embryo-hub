@@ -40,6 +40,7 @@ function createMcpHandler({ store, readBody, sendJson }) {
         type: 'object',
         properties: {
           agent: { type: 'string' },
+          since: { type: 'string', description: 'ISO-8601 datetime; only messages created after this time' },
           limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT }
         }
       }
@@ -103,7 +104,13 @@ function createMcpHandler({ store, readBody, sendJson }) {
 
   function resolveAgent(pathname, headers) {
     const m = String(pathname || '').match(/^\/mcp\/([^/]+)(?:\/|$)/);
-    if (m) return decodeURIComponent(m[1]);
+    if (m) {
+      try {
+        return decodeURIComponent(m[1]);
+      } catch {
+        throw new Error('Invalid agent name in URL');
+      }
+    }
     const h = headers && headers['x-agent-name'];
     if (h) return String(h);
     return null;
@@ -124,7 +131,7 @@ function createMcpHandler({ store, readBody, sendJson }) {
       case 'hub_get_inbox': {
         const agent = String(args.agent || requestAgent || '').trim();
         if (!agent) throw new Error('agent is required');
-        const all = await store.getInbox(agent);
+        const all = await store.getInbox(agent, { since: args.since });
         const limit = clampLimit(args.limit);
         return { agent, total: all.length, messages: lastN(all, limit) };
       }
@@ -226,7 +233,12 @@ function createMcpHandler({ store, readBody, sendJson }) {
     }
 
     const url = new URL(req.url, 'http://localhost');
-    const requestAgent = resolveAgent(url.pathname, req.headers);
+    let requestAgent;
+    try {
+      requestAgent = resolveAgent(url.pathname, req.headers);
+    } catch (err) {
+      return sendJson(res, 400, rpcError(null, -32700, err.message || 'Invalid agent name'));
+    }
 
     if (Array.isArray(body)) {
       const out = (await Promise.all(body.map(msg => handleMessage(msg, requestAgent)))).filter(Boolean);

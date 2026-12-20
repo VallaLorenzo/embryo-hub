@@ -214,7 +214,7 @@ const server = http.createServer(async (req, res) => {
 
     // 7. Универсальный MCP-сервер (защищён HUB_API_KEY)
     if (pathname === '/mcp' || pathname.startsWith('/mcp/')) {
-      return handleMcp(req, res);
+      return await handleMcp(req, res);
     }
 
     // 6. Дайджесты координатора (чтение, требует HUB_API_KEY)
@@ -246,14 +246,24 @@ const server = http.createServer(async (req, res) => {
 
     // 4. Входящие для конкретной модели
     if (req.method === 'GET' && pathname.startsWith('/inbox/')) {
-      const agent = decodeURIComponent(pathname.replace('/inbox/', '')).trim();
-      const list = await store.getInbox(agent);
+      let agent;
+      try {
+        agent = decodeURIComponent(pathname.replace('/inbox/', '')).trim();
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid agent name in URL' });
+      }
+      const list = await store.getInbox(agent, { since: searchParams.get('since') });
       return sendJson(res, 200, { agent, count: list.length, messages: list });
     }
 
     // 5. Получение ветки по ID узла
     if (req.method === 'GET' && pathname.startsWith('/thread/')) {
-      const id = decodeURIComponent(pathname.replace('/thread/', '')).trim();
+      let id;
+      try {
+        id = decodeURIComponent(pathname.replace('/thread/', '')).trim();
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid thread ID in URL' });
+      }
       const thread = await store.getThread(id);
       if (!thread) return sendJson(res, 404, { error: 'Message not found' });
       return sendJson(res, 200, thread);
