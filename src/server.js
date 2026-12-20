@@ -5,6 +5,8 @@ const { URL } = require('url');
 const fs = require('fs');
 const path = require('path');
 const store = require('./store-supabase');
+const { createMcpHandler } = require('./mcp');
+const handleMcp = createMcpHandler({ store, readBody, sendJson });
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
@@ -149,7 +151,7 @@ const server = http.createServer(async (req, res) => {
   // CORS headers for external access
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Agent-Name');
 
   if (req.method === 'OPTIONS') {
     return sendJson(res, 200, {});
@@ -163,7 +165,7 @@ const server = http.createServer(async (req, res) => {
   const { pathname, searchParams } = url;
 
   // Serve static files for GET requests to non-API paths
-  if (req.method === 'GET' && !pathname.startsWith('/health') && !pathname.startsWith('/api') && !pathname.startsWith('/digests') && !pathname.startsWith('/messages') && !pathname.startsWith('/inbox/') && !pathname.startsWith('/thread/')) {
+  if (req.method === 'GET' && !pathname.startsWith('/health') && !pathname.startsWith('/api') && !pathname.startsWith('/digests') && !pathname.startsWith('/mcp') && !pathname.startsWith('/messages') && !pathname.startsWith('/inbox/') && !pathname.startsWith('/thread/')) {
     return serveStatic(req, res);
   }
 
@@ -208,6 +210,11 @@ const server = http.createServer(async (req, res) => {
     // API key required for all other endpoints
     if (!checkApiKey(req, searchParams)) {
       return sendJson(res, 401, { error: 'Unauthorized: valid API key required' });
+    }
+
+    // 7. Универсальный MCP-сервер (защищён HUB_API_KEY)
+    if (pathname === '/mcp' || pathname.startsWith('/mcp/')) {
+      return handleMcp(req, res);
     }
 
     // 6. Дайджесты координатора (чтение, требует HUB_API_KEY)

@@ -1,0 +1,249 @@
+'use strict';
+
+// Minimal stateless MCP server (Streamable HTTP transport, plain JSON responses)
+// for embryo-hub. No external dependencies.
+//
+// Wire-up in server.js (after the checkApiKey block, so /mcp uses the same key):
+//   const { createMcpHandler } = require('./mcp');
+//   const handleMcp = createMcpHandler({ store, readBody, sendJson });
+//   ...
+//   if (pathname === '/mcp') return handleMcp(req, res);
+
+const SUPPORTED_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+const DEFAULT_LIMIT = 50;
+const MAX_LIMIT = 200;
+
+function createMcpHandler({ store, readBody, sendJson }) {
+  const tools = [
+    {
+      name: 'hub_list_messages',
+      description:
+        'List hub messages with optional filters. Returns the most recent `limit` matches (default 50).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          topic: { type: 'string' },
+          from: { type: 'string', description: 'Author (agent name)' },
+          to: { type: 'string', description: 'Addressee (agent name)' },
+          kind: { type: 'string' },
+          status: { type: 'string' },
+          parent_id: { type: 'string' },
+          round: { type: 'string' },
+          limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT }
+        }
+      }
+    },
+    {
+      name: 'hub_get_inbox',
+      description: 'Messages addressed to an agent. Use `agent` argument or `X-Agent-Name` header (path /mcp/<name>).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agent: { type: 'string' },
+          limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT }
+        }
+      }
+    },
+    {
+      name: 'hub_get_thread',
+      description: 'Get the whole thread (branch) for a message id.',
+      inputSchema: {
+        type: 'object',
+        properties: { id: { type: 'string' } },
+        required: ['id']
+      }
+    },
+    {
+      name: 'hub_post_message',
+      description:
+        'Post a new message to the hub. `message` is the same JSON object you would send to POST /messages ' +
+        '(topic, to, kind, parent_id, text, ...). On /mcp/<name> "from" defaults to <name>; on shared /mcp "message.from" is required.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          message: {
+            type: 'object',
+            description: 'Message to post (same fields as POST /messages).',
+            properties: {
+              id: { type: 'string' },
+              parent_id: { type: 'string' },
+              topic: { type: 'string', default: 'general' },
+              round: { type: 'integer', default: 1 },
+              from: { type: 'string' },
+              to: { type: 'string', default: 'all' },
+              kind: { type: 'string', default: 'claim' },
+              status: { type: 'string', default: 'open' },
+              text: { type: 'string', description: 'Message text (required)' }
+            },
+            required: ['text']
+          }
+        },
+        required: ['message']
+      }
+    },
+    {
+      name: 'hub_get_digests',
+      description: 'Read coordinator digests (most recent `limit`, default 50).',
+      inputSchema: {
+        type: 'object',
+        properties: { limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT } }
+      }
+    }
+  ];
+
+  function clampLimit(v) {
+    const n = parseInt(v, 10);
+    if (!Number.isFinite(n) || n < 1) return DEFAULT_LIMIT;
+    return Math.min(n, MAX_LIMIT);
+  }
+
+  function lastN(list, limit) {
+    return Array.isArray(list) ? list.slice(-limit) : list;
+  }
+
+  function resolveAgent(pathname, headers) {
+    const m = String(pathname || '').match(/^\/mcp\/([^/]+)(?:\/|$)/);
+    if (m) return decodeURIComponent(m[1]);
+    const h = headers && headers['x-agent-name'];
+    if (h) return String(h);
+    return null;
+  }
+
+  async function callTool(name, args, requestAgent) {
+    args = args && typeof args === 'object' ? args : {};
+    switch (name) {
+      case 'hub_list_messages': {
+        const filters = {};
+        for (const k of ['topic', 'from', 'to', 'kind', 'status', 'parent_id', 'round']) {
+          if (args[k] !== undefined && args[k] !== '') filters[k] = String(args[k]);
+        }
+        const all = await store.filterMessages(filters);
+        const limit = clampLimit(args.limit);
+        return { total: all.length, returned: Math.min(all.length, limit), messages: lastN(all, limit) };
+      }
+      case 'hub_get_inbox': {
+        const agent = String(args.agent || requestAgent || '').trim();
+        if (!agent) throw new Error('agent is required');
+        const all = await store.getInbox(agent);
+        const limit = clampLimit(args.limit);
+        return { agent, total: all.length, messages: lastN(all, limit) };
+      }
+      case 'hub_get_thread': {
+        if (!args.id) throw new Error('id is required');
+        const thread = await store.getThread(String(args.id).trim());
+        if (!thread) throw new Error('Message not found');
+        return thread;
+      }
+      case 'hub_post_message': {
+        if (!args.message || typeof args.message !== 'object' || Array.isArray(args.message)) {
+          throw new Error('message must be an object');
+        }
+        if (requestAgent) {
+          const payload = Object.assign({ from: requestAgent }, args.message);
+          return await store.appendMessage(payload);
+        }
+        if (typeof args.message.from !== 'string' || !args.message.from.trim()) {
+          throw new Error('message.from is required on shared /mcp endpoint');
+        }
+        return await store.appendMessage(args.message);
+      }
+      case 'hub_get_digests': {
+        const limit = clampLimit(args.limit);
+        const list = await store.getCoordinatorDigests({ limit });
+        return { count: list.length, digests: list };
+      }
+      default:
+        return undefined;
+    }
+  }
+
+  const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id: id === undefined ? null : id, error: { code, message } });
+
+  // Returns a JSON-RPC response object, or null for notifications / client responses.
+  async function handleMessage(msg, requestAgent) {
+    if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') {
+      return rpcError(msg && msg.id, -32600, 'Invalid Request');
+    }
+    const isNotification = msg.id === undefined || msg.id === null;
+    if (typeof msg.method !== 'string') return null; // a response from the client: ignore
+    if (isNotification) return null; // e.g. notifications/initialized
+
+    switch (msg.method) {
+      case 'initialize': {
+        const asked = msg.params && msg.params.protocolVersion;
+        const version = SUPPORTED_VERSIONS.includes(asked) ? asked : SUPPORTED_VERSIONS[0];
+        return {
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: version,
+            capabilities: { tools: { listChanged: false } },
+            serverInfo: { name: 'embryo-hub', version: '0.1.0' },
+            instructions:
+              'Embryo Hub message exchange. Read your inbox with hub_get_inbox, follow branches with hub_get_thread, reply with hub_post_message.'
+          }
+        };
+      }
+      case 'ping':
+        return { jsonrpc: '2.0', id: msg.id, result: {} };
+      case 'tools/list':
+        return { jsonrpc: '2.0', id: msg.id, result: { tools } };
+      case 'tools/call': {
+        const name = msg.params && msg.params.name;
+        if (!tools.some(t => t.name === name)) {
+          return rpcError(msg.id, -32602, `Unknown tool: ${name}`);
+        }
+        try {
+          const data = await callTool(name, msg.params.arguments, requestAgent);
+          return {
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] }
+          };
+        } catch (err) {
+          return {
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { content: [{ type: 'text', text: `Error: ${err.message}` }], isError: true }
+          };
+        }
+      }
+      default:
+        return rpcError(msg.id, -32601, `Method not found: ${msg.method}`);
+    }
+  }
+
+  return async function handleMcp(req, res) {
+    if (req.method !== 'POST') {
+      res.setHeader('Allow', 'POST');
+      return sendJson(res, 405, { error: 'Use POST for MCP requests' });
+    }
+    let body;
+    try {
+      body = await readBody(req);
+    } catch (err) {
+      return sendJson(res, 400, rpcError(null, -32700, err.message));
+    }
+
+    const url = new URL(req.url, 'http://localhost');
+    const requestAgent = resolveAgent(url.pathname, req.headers);
+
+    if (Array.isArray(body)) {
+      const out = (await Promise.all(body.map(msg => handleMessage(msg, requestAgent)))).filter(Boolean);
+      if (out.length === 0) {
+        res.writeHead(202);
+        return res.end();
+      }
+      return sendJson(res, 200, out);
+    }
+
+    const out = await handleMessage(body, requestAgent);
+    if (!out) {
+      res.writeHead(202);
+      return res.end();
+    }
+    return sendJson(res, 200, out);
+  };
+}
+
+module.exports = { createMcpHandler };
