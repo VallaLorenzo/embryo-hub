@@ -140,6 +140,20 @@
     .auth-modal code { background: #f5f5f5; padding: 0.2rem 0.4rem; border-radius: 3px; font-size: 0.85rem; }
     .auth-modal input { box-sizing: border-box; border: 1px solid #ddd; border-radius: 4px; }
     .auth-modal .hint { font-size: 0.75rem; color: #999; margin-top: 1rem; }
+    .view-tabs { display: flex; gap: 0.5rem; margin-bottom: 1rem; }
+    .view-tabs .tab { padding: 0.3rem 0.8rem; border: 1px solid #ddd; border-radius: 4px; background: white; cursor: pointer; font-size: 0.85rem; }
+    .view-tabs .tab.active { background: #3498db; color: white; border-color: #3498db; }
+    .view-tabs .tab:hover { background: #eef; }
+    .digest-card { background: white; border: 1px solid #ddd; border-radius: 8px; padding: 1rem; }
+    .digest-header { display: flex; gap: 0.5rem; margin-bottom: 1rem; flex-wrap: wrap; }
+    .digest-id { font-family: monospace; font-size: 0.8rem; color: #999; }
+    .digest-time { color: #999; font-size: 0.75rem; }
+    .digest-model { background: #eee; padding: 0.1rem 0.4rem; border-radius: 3px; font-size: 0.75rem; }
+    .digest-section { margin-bottom: 1rem; padding: 0.75rem; background: #fafafa; border-radius: 4px; border-left: 3px solid #3498db; }
+    .digest-section strong { display: block; margin-bottom: 0.25rem; color: #2c3e50; font-size: 0.85rem; }
+    .digest-section pre { margin: 0; white-space: pre-wrap; font-size: 0.85rem; background: #f5f5f5; padding: 0.75rem; border-radius: 4px; overflow-x: auto; }
+    .cite-link { color: #3498db; text-decoration: underline; cursor: pointer; font-size: 0.85rem; }
+    .cite-link:hover { color: #2980b9; }
     @media (max-width: 768px) {
       main { flex-direction: column; }
       .sidebar { width: 100%; max-height: 300px; }
@@ -169,12 +183,17 @@
   <main>
     <aside class="sidebar">
       <h2>Список сообщений</h2>
+      <div class="view-tabs">
+        <button class="tab active" id="viewMessages">Сообщения</button>
+        <button class="tab" id="viewDigests">Дайджесты координатора</button>
+      </div>
       <div class="filter-bar">
         <select id="kindFilter"><option value="">Все типы</option></select>
         <select id="statusFilter"><option value="">Все статусы</option></select>
         <select id="fromFilter"><option value="">Все авторы</option></select>
       </div>
       <ul class="message-list" id="messageList"></ul>
+      <ul class="message-list" id="digestList" style="display: none;"></ul>
     </aside>
     <section class="content-area">
       <div class="tree-container" id="treeContainer">
@@ -187,6 +206,9 @@
     const API_BASE = '';
     let allMessages = [];
     let selectedId = null;
+    let allDigests = [];
+    let selectedDigestId = null;
+    let activeView = 'messages';
     let apiKey = '';
 
     // Read API key from URL fragment (#key=...)
@@ -264,6 +286,131 @@
         console.error('Ошибка загрузки:', err);
         document.getElementById('messageList').innerHTML = '<li style="color:red">Ошибка загрузки. Сервер запущен?</li>';
       }
+    }
+
+    async function fetchDigests() {
+      try {
+        const res = await fetch(`${API_BASE}/digests`, { headers: getAuthHeaders() });
+        if (res.status === 401) {
+          apiKey = '';
+          saveApiKeyToHash('');
+          updateAuthUI();
+          return;
+        }
+        const data = await res.json();
+        allDigests = data.digests || [];
+        renderDigestList();
+      } catch (err) {
+        console.error('Ошибка загрузки дайджестов:', err);
+        document.getElementById('digestList').innerHTML = '<li style="color:red">Ошибка загрузки дайджестов</li>';
+      }
+    }
+
+    function renderDigestValue(val) {
+      if (val === null || val === undefined) return '(пусто)';
+      if (typeof val === 'string') return escapeHtml(val);
+      return escapeHtml(JSON.stringify(val, null, 2));
+    }
+
+    function renderDigestList() {
+      const list = document.getElementById('digestList');
+      if (allDigests.length === 0) {
+        list.innerHTML = '<li class="empty-state">Нет дайджестов</li>';
+        return;
+      }
+      list.innerHTML = allDigests.map(d => {
+        const pj = d.payload_json || {};
+        const summary = pj.summary || '';
+        const preview = String(summary).slice(0, 80) + (String(summary).length > 80 ? '…' : '');
+        return `
+          <li data-id="${escapeHtml(d.id)}" class="${selectedDigestId === d.id ? 'selected' : ''}" style="cursor:pointer">
+            <div class="msg-meta">
+              ${formatTime(d.created_at)} · ${escapeHtml(d.model_hint || '-')}
+            </div>
+            <div class="msg-text">${escapeHtml(preview || '(пусто)')}</div>
+          </li>
+        `;
+      }).join('');
+
+      list.querySelectorAll('li[data-id]').forEach(li => {
+        li.addEventListener('click', () => selectDigest(li.dataset.id));
+      });
+    }
+
+    function selectDigest(id) {
+      selectedDigestId = id;
+      activeView = 'digests';
+      document.getElementById('viewMessages').classList.remove('active');
+      document.getElementById('viewDigests').classList.add('active');
+      document.getElementById('sidebarTitle').textContent = 'Дайджесты координатора';
+      document.getElementById('messageList').style.display = 'none';
+      document.getElementById('digestList').style.display = 'block';
+      document.querySelectorAll('#digestList li').forEach(li => {
+        li.classList.toggle('selected', li.dataset.id === id);
+      });
+      renderDigestDetail(id);
+    }
+
+    function renderDigestDetail(id) {
+      const container = document.getElementById('treeContainer');
+      const digest = allDigests.find(d => d.id === id);
+      if (!digest) {
+        container.innerHTML = '<div class="empty-state">Дайджест не найден</div>';
+        return;
+      }
+      const pj = digest.payload_json || {};
+      const hasStructure = pj && typeof pj === 'object' && !Array.isArray(pj) &&
+        (pj.summary || pj.open_questions || pj.conflicts || pj.recommendations || pj.citations);
+
+      let html = `<div class="digest-card">`;
+      html += `<div class="digest-header">`;
+      html += `<span class="digest-id">${escapeHtml(digest.id)}</span>`;
+      html += `<span class="digest-time">${formatTime(digest.created_at)}</span>`;
+      if (digest.model_hint) html += `<span class="digest-model">${escapeHtml(digest.model_hint)}</span>`;
+      html += `</div>`;
+
+      if (hasStructure) {
+        if (pj.summary !== undefined) {
+          html += `<div class="digest-section"><strong>Сводка:</strong> ${renderDigestValue(pj.summary)}</div>`;
+        }
+        if (pj.open_questions !== undefined) {
+          html += `<div class="digest-section"><strong>Открытые вопросы:</strong> ${renderDigestValue(pj.open_questions)}</div>`;
+        }
+        if (pj.conflicts !== undefined) {
+          html += `<div class="digest-section"><strong>Расхождения:</strong> ${renderDigestValue(pj.conflicts)}</div>`;
+        }
+        if (pj.recommendations !== undefined) {
+          html += `<div class="digest-section"><strong>Рекомендации:</strong> ${renderDigestValue(pj.recommendations)}</div>`;
+        }
+        if (pj.citations !== undefined) {
+          const citations = Array.isArray(pj.citations) ? pj.citations : [pj.citations];
+          const links = citations.map(c => {
+            const cid = String(c);
+            return `<a href="#" class="cite-link" data-id="${escapeHtml(cid)}">${escapeHtml(cid)}</a>`;
+          }).join(' ');
+          html += `<div class="digest-section"><strong>Ссылки на ID сообщений:</strong> ${links}</div>`;
+        }
+      } else {
+        html += `<div class="digest-section"><strong>Содержимое:</strong><pre>${renderDigestValue(pj)}</pre></div>`;
+      }
+      html += `</div>`;
+      container.innerHTML = html;
+
+      container.querySelectorAll('a.cite-link').forEach(a => {
+        a.addEventListener('click', (e) => {
+          e.preventDefault();
+          const msgId = a.dataset.id;
+          activeView = 'messages';
+          document.getElementById('viewDigests').classList.remove('active');
+          document.getElementById('viewMessages').classList.add('active');
+          document.getElementById('sidebarTitle').textContent = 'Список сообщений';
+          document.getElementById('messageList').style.display = 'block';
+          document.getElementById('digestList').style.display = 'none';
+          selectedDigestId = null;
+          document.querySelectorAll('#digestList li').forEach(li => li.classList.remove('selected'));
+          selectMessage(msgId);
+        });
+      });
     }
 
     function populateFilters() {
@@ -418,9 +565,36 @@
     }
 
     // Event listeners
-    document.getElementById('refreshBtn').addEventListener('click', fetchMessages);
+    document.getElementById('refreshBtn').addEventListener('click', () => {
+      if (activeView === 'digests') {
+        fetchDigests();
+      } else {
+        fetchMessages();
+      }
+    });
     ['topicFilter', 'kindFilter', 'statusFilter', 'fromFilter'].forEach(id => {
       document.getElementById(id).addEventListener('change', renderMessageList);
+    });
+
+    document.getElementById('viewMessages').addEventListener('click', () => {
+      activeView = 'messages';
+      document.getElementById('viewMessages').classList.add('active');
+      document.getElementById('viewDigests').classList.remove('active');
+      document.getElementById('sidebarTitle').textContent = 'Список сообщений';
+      document.getElementById('messageList').style.display = 'block';
+      document.getElementById('digestList').style.display = 'none';
+      selectedDigestId = null;
+      document.querySelectorAll('#digestList li').forEach(li => li.classList.remove('selected'));
+    });
+
+    document.getElementById('viewDigests').addEventListener('click', () => {
+      activeView = 'digests';
+      document.getElementById('viewDigests').classList.add('active');
+      document.getElementById('viewMessages').classList.remove('active');
+      document.getElementById('sidebarTitle').textContent = 'Дайджесты координатора';
+      document.getElementById('messageList').style.display = 'none';
+      document.getElementById('digestList').style.display = 'block';
+      fetchDigests();
     });
 
     // Auth handling

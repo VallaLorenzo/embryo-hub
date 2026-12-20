@@ -163,7 +163,7 @@ const server = http.createServer(async (req, res) => {
   const { pathname, searchParams } = url;
 
   // Serve static files for GET requests to non-API paths
-  if (req.method === 'GET' && !pathname.startsWith('/health') && !pathname.startsWith('/api') && !pathname.startsWith('/messages') && !pathname.startsWith('/inbox/') && !pathname.startsWith('/thread/')) {
+  if (req.method === 'GET' && !pathname.startsWith('/health') && !pathname.startsWith('/api') && !pathname.startsWith('/digests') && !pathname.startsWith('/messages') && !pathname.startsWith('/inbox/') && !pathname.startsWith('/thread/')) {
     return serveStatic(req, res);
   }
 
@@ -208,6 +208,13 @@ const server = http.createServer(async (req, res) => {
     // API key required for all other endpoints
     if (!checkApiKey(req, searchParams)) {
       return sendJson(res, 401, { error: 'Unauthorized: valid API key required' });
+    }
+
+    // 6. Дайджесты координатора (чтение, требует HUB_API_KEY)
+    if (req.method === 'GET' && pathname === '/digests') {
+      const limit = searchParams.get('limit');
+      const list = await store.getCoordinatorDigests({ limit });
+      return sendJson(res, 200, { count: list.length, digests: list });
     }
 
     // 2. Добавление сообщения

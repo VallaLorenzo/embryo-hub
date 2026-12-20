@@ -293,6 +293,22 @@ async function appendCoordinatorDigest(payload) {
   };
 }
 
+async function getCoordinatorDigests({ limit = 20 } = {}) {
+  await ensureSchema();
+  const clamped = Math.min(Math.max(Number.parseInt(limit, 10) || 20, 1), 100);
+  const result = await pool.query(
+    'SELECT id, model_hint, payload_json, source_cursor, created_at FROM coordinator_digests ORDER BY created_at DESC LIMIT $1',
+    [clamped]
+  );
+  return result.rows.map(row => ({
+    id: row.id,
+    model_hint: row.model_hint,
+    payload_json: row.payload_json,
+    source_cursor: row.source_cursor,
+    created_at: row.created_at.toISOString()
+  }));
+}
+
 module.exports = {
   readAll,
   appendMessage,
@@ -301,6 +317,7 @@ module.exports = {
   getInbox,
   getBootstrapState,
   appendCoordinatorDigest,
+  getCoordinatorDigests,
   ensureSchema,
   pool
 };
