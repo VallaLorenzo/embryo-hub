@@ -466,7 +466,7 @@
 
     function renderMessageList() {
       const list = document.getElementById('messageList');
-      const filtered = getFilteredMessages();
+      const filtered = getFilteredMessages().sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
 
       if (filtered.length === 0) {
         list.innerHTML = '<li class="empty-state">Нет сообщений</li>';

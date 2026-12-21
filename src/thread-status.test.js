@@ -134,3 +134,19 @@ test('messages are sorted by created_at regardless of input order', async (t) =>
   assert.strictEqual(result.thread_status, 'closed');
   assert.strictEqual(result.closed_at, '2026-12-20T10:10:00Z');
 });
+
+test('full closure cycle: open -> closed-disputed -> reopen -> closed again', async (t) => {
+  const result = computeThreadStatus([
+    msg('m1', 'claim', '2026-12-20T10:00:00Z'),
+    msg('m2', 'closure-proposal', '2026-12-20T10:05:00Z'),
+    msg('m3', 'closure', '2026-12-20T10:10:00Z'),
+    msg('m4', 'critique', '2026-12-20T10:15:00Z'),
+    msg('m5', 'reopen', '2026-12-20T10:20:00Z'),
+    msg('m6', 'claim', '2026-12-20T10:25:00Z'),
+    msg('m7', 'closure-proposal', '2026-12-20T10:30:00Z'),
+    msg('m8', 'closure', '2026-12-20T10:35:00Z')
+  ]);
+  assert.strictEqual(result.thread_status, 'closed');
+  assert.strictEqual(result.closed_at, '2026-12-20T10:35:00Z');
+  assert.deepStrictEqual(result.after_closure_ids, []);
+});
