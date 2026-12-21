@@ -1,4 +1,5 @@
 const { Pool } = require('pg');
+const { computeThreadStatus } = require('./thread-status.js');
 
 // Use DATABASE_URL from environment variables (for Render deployment)
 // Falls back to individual env vars for local development
@@ -178,9 +179,21 @@ async function getThread(targetId) {
     curr = curr.parent_id ? byId.get(curr.parent_id) : null;
   }
 
+  // Собираем всё поддерево корня для расчёта статуса ветки
+  const root = chain[0];
+  const subtreeIds = new Set();
+  const collectSubtree = (id) => {
+    subtreeIds.add(id);
+    all.filter(m => m.parent_id === id).forEach(child => collectSubtree(child.id));
+  };
+  collectSubtree(root.id);
+  const subtreeMessages = all.filter(m => subtreeIds.has(m.id))
+    .sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+  const { thread_status, closed_at, after_closure_ids } = computeThreadStatus(subtreeMessages);
+
   // Добавляем прямых потомков целевого узла
   const children = all.filter(m => m.parent_id === targetId);
-  return { root_to_node: chain, replies: children };
+  return { root_to_node: chain, replies: children, thread_status, closed_at, after_closure_ids };
 }
 
 async function filterMessages(filters) {
@@ -230,42 +243,49 @@ async function getBootstrapState({ limit = 50 } = {}) {
   await ensureSchema();
   const clamped = Math.min(Math.max(Number.parseInt(limit, 10) || 50, 1), 200);
 
-  // Последние N событий/сообщений (срез для холодного старта)
-  const eventsResult = await pool.query(
-    'SELECT * FROM messages ORDER BY created_at DESC LIMIT $1',
-    [clamped]
-  );
-  const recent_events = eventsResult.rows.map(mapRow).reverse();
+  // Все сообщения для расчёта thread_status и recent_events
+  const allResult = await pool.query('SELECT * FROM messages ORDER BY created_at ASC');
+  const all = allResult.rows.map(mapRow);
 
-  // Сводка по тредам: корень цепочки = id треда, кол-во сообщений, последняя активность
-  const threadsResult = await pool.query(`
-    WITH RECURSIVE thread_tree AS (
-      SELECT id, parent_id, id AS root_id, created_at
-      FROM messages
-      WHERE parent_id IS NULL
-      UNION ALL
-      SELECT m.id, m.parent_id, t.root_id, m.created_at
-      FROM messages m
-      JOIN thread_tree t ON m.parent_id = t.id
-    )
-    SELECT root_id AS id, COUNT(*)::int AS message_count, MAX(created_at) AS last_activity
-    FROM thread_tree
-    GROUP BY root_id
-    ORDER BY last_activity DESC NULLS LAST
-  `);
-  const threads_summary = threadsResult.rows.map(row => ({
-    id: row.id,
-    message_count: row.message_count,
-    last_activity: row.last_activity ? row.last_activity.toISOString() : null
-  }));
+  // Последние N событий/сообщений
+  const recent_events = all.slice(-clamped).reverse();
+
+  // Группировка по корням тредов
+  const rootOf = new Map();
+  const findRoot = (id) => {
+    if (rootOf.has(id)) return rootOf.get(id);
+    const m = all.find(x => x.id === id);
+    if (!m || !m.parent_id) { rootOf.set(id, id); return id; }
+    const root = findRoot(m.parent_id);
+    rootOf.set(id, root);
+    return root;
+  };
+  const byRoot = new Map();
+  all.forEach(m => {
+    const root = findRoot(m.id);
+    if (!byRoot.has(root)) byRoot.set(root, []);
+    byRoot.get(root).push(m);
+  });
+
+  // Сводка по тредам со статусом ветки
+  const threads_summary = [];
+  for (const [rootId, messages] of byRoot) {
+    const { thread_status, closed_at } = computeThreadStatus(messages);
+    const last_activity = messages[messages.length - 1].created_at;
+    threads_summary.push({
+      id: rootId,
+      message_count: messages.length,
+      last_activity: last_activity ? last_activity.toISOString() : null,
+      thread_status,
+      closed_at
+    });
+  }
+  threads_summary.sort((a, b) => new Date(b.last_activity) - new Date(a.last_activity));
 
   // Метаданные БД
-  const metaResult = await pool.query(
-    'SELECT COUNT(*)::int AS total, MAX(created_at) AS last_event_at FROM messages'
-  );
   const meta = {
-    messages_total: metaResult.rows[0].total,
-    last_event_at: metaResult.rows[0].last_event_at ? metaResult.rows[0].last_event_at.toISOString() : null
+    messages_total: all.length,
+    last_event_at: all.length > 0 ? all[all.length - 1].created_at.toISOString() : null
   };
 
   return {

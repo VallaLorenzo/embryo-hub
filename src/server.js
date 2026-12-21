@@ -177,7 +177,7 @@ const server = http.createServer(async (req, res) => {
   try {
     // 1. Проверка работоспособности (public)
     if (req.method === 'GET' && pathname === '/health') {
-      return sendJson(res, 200, { ok: true, service: 'embryo-hub' });
+      return sendJson(res, 200, { ok: true, service: 'embryo-hub', commit: process.env.RENDER_GIT_COMMIT || null });
     }
 
     // Coordinator endpoints: separate key (COORDINATOR_API_KEY), fail-closed,
@@ -276,6 +276,9 @@ const server = http.createServer(async (req, res) => {
 
     return sendJson(res, 404, { error: 'Not found' });
   } catch (err) {
+    if (err.message && err.message.startsWith('Duplicate id')) {
+      return sendJson(res, 409, { error: err.message });
+    }
     return sendJson(res, 400, { error: err.message });
   }
 });
