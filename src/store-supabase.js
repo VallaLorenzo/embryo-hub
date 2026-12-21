@@ -286,7 +286,7 @@ async function getBootstrapState({ limit = 50 } = {}) {
     threads_summary.push({
       id: rootId,
       message_count: messages.length,
-      last_activity: last_activity ? last_activity.toISOString() : null,
+      last_activity: last_activity || null,
       thread_status,
       closed_at
     });
@@ -296,7 +296,7 @@ async function getBootstrapState({ limit = 50 } = {}) {
   // Метаданные БД
   const meta = {
     messages_total: all.length,
-    last_event_at: all.length > 0 ? all[all.length - 1].created_at.toISOString() : null
+    last_event_at: all.length > 0 ? all[all.length - 1].created_at : null
   };
 
   return {
