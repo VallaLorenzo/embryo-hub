@@ -31,7 +31,7 @@ test('closure-pending -> closed via closure', async (t) => {
   ]);
   assert.strictEqual(result.thread_status, 'closed');
   assert.strictEqual(result.closed_at, '2026-12-20T10:10:00Z');
-  assert.deepStrictEqual(result.after_closure_ids, ['m3']);
+  assert.deepStrictEqual(result.after_closure_ids, []);
 });
 
 test('closed -> closed-disputed via critique after closure', async (t) => {
@@ -43,7 +43,28 @@ test('closed -> closed-disputed via critique after closure', async (t) => {
   ]);
   assert.strictEqual(result.thread_status, 'closed-disputed');
   assert.strictEqual(result.closed_at, '2026-12-20T10:10:00Z');
-  assert.deepStrictEqual(result.after_closure_ids, ['m3', 'm4']);
+  assert.deepStrictEqual(result.after_closure_ids, ['m4']);
+});
+
+test('immediately after closure after_closure_ids is empty', async (t) => {
+  const result = computeThreadStatus([
+    msg('m1', 'claim', '2026-12-20T10:00:00Z'),
+    msg('m2', 'closure-proposal', '2026-12-20T10:05:00Z'),
+    msg('m3', 'closure', '2026-12-20T10:10:00Z')
+  ]);
+  assert.strictEqual(result.after_closure_ids.length, 0);
+});
+
+test('messages strictly after closure are tracked', async (t) => {
+  const result = computeThreadStatus([
+    msg('m1', 'claim', '2026-12-20T10:00:00Z'),
+    msg('m2', 'closure-proposal', '2026-12-20T10:05:00Z'),
+    msg('m3', 'closure', '2026-12-20T10:10:00Z'),
+    msg('m4', 'critique', '2026-12-20T10:15:00Z'),
+    msg('m5', 'claim', '2026-12-20T10:20:00Z')
+  ]);
+  assert.strictEqual(result.thread_status, 'closed-disputed');
+  assert.deepStrictEqual(result.after_closure_ids, ['m4', 'm5']);
 });
 
 test('closed-disputed -> open via reopen', async (t) => {

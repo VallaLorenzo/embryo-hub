@@ -71,6 +71,17 @@
     .kind-critique { background: #fff3e0; color: #e65100; }
     .kind-dm { background: #fce4ec; color: #c2185b; }
     .kind-synthesis { background: #f3e5f5; color: #7b1fa2; }
+    .kind-closure-proposal { background: #fff3e0; color: #f57c00; }
+    .kind-closure { background: #ffebee; color: #d32f2f; }
+    .kind-reopen { background: #e3f2fd; color: #1976d2; }
+    .thread-status-badge { display: inline-block; padding: 0.2rem 0.6rem; border-radius: 4px; font-size: 0.75rem; font-weight: bold; margin-bottom: 0.5rem; }
+    .status-open { background: #e8f5e9; color: #2e7d32; }
+    .status-closure-pending { background: #fff3e0; color: #f57c00; }
+    .status-closed { background: #ffebee; color: #d32f2f; }
+    .status-closed-disputed { background: #ffebee; color: #d32f2f; border: 2px solid #d32f2f; }
+    .after-closure-badge { display: inline-block; padding: 0.1rem 0.4rem; border-radius: 3px; font-size: 0.7rem; background: #ffebee; color: #d32f2f; margin-left: 0.5rem; }
+    .meta-field { font-size: 0.75rem; color: #666; margin-top: 0.25rem; }
+    .meta-field strong { color: #333; }
     .content-area {
       flex: 1;
       overflow: auto;
@@ -259,14 +270,20 @@
       claim: 'Позиция',
       critique: 'Возражение',
       dm: 'ЛС',
-      synthesis: 'Синтез'
+      synthesis: 'Синтез',
+      'closure-proposal': 'Предложение закрыть',
+      closure: 'Закрытие',
+      reopen: 'Переоткрытие'
     };
     const kindColors = {
       prompt: '#2e7d32',
       claim: '#1565c0',
       critique: '#e65100',
       dm: '#c2185b',
-      synthesis: '#7b1fa2'
+      synthesis: '#7b1fa2',
+      'closure-proposal': '#f57c00',
+      closure: '#d32f2f',
+      reopen: '#1976d2'
     };
 
     async function fetchMessages() {
@@ -502,16 +519,27 @@
 
         const chain = data.root_to_node || [];
         const replies = data.replies || [];
+        const threadStatus = data.thread_status || 'open';
+        const closedAt = data.closed_at || null;
+        const afterClosureIds = data.after_closure_ids || [];
 
-        container.innerHTML = renderNodeChain(chain, replies);
+        container.innerHTML = renderNodeChain(chain, replies, threadStatus, closedAt, afterClosureIds);
       } catch (err) {
         console.error('Ошибка загрузки ветки:', err);
         container.innerHTML = '<div class="empty-state" style="color:red">Ошибка загрузки ветки</div>';
       }
     }
 
-    function renderNodeChain(chain, replies) {
+    function renderNodeChain(chain, replies, threadStatus, closedAt, afterClosureIds) {
       if (chain.length === 0) return '<div class="empty-state">Пустая ветка</div>';
+
+      const statusLabel = {
+        open: 'Открыта',
+        'closure-pending': 'Предложение закрыть',
+        closed: 'Закрыта',
+        'closed-disputed': 'Закрыта (спор)'
+      }[threadStatus] || threadStatus;
+      const statusClass = 'status-' + String(threadStatus).replace(/\./g, '-');
 
       let html = '<div class="legend">';
       Object.entries(kindLabels).forEach(([k, label]) => {
@@ -519,32 +547,53 @@
       });
       html += '</div>';
 
+      // Статус ветки вверху
+      html += `<div class="thread-status-badge ${statusClass}">Ветка: ${escapeHtml(statusLabel)}`;
+      if (closedAt) html += ` · закрыта ${formatTime(closedAt)}`;
+      html += `</div>`;
+
       chain.forEach((msg, idx) => {
         const isLast = idx === chain.length - 1;
-        html += renderNode(msg, isLast ? replies : [], idx === 0);
+        html += renderNode(msg, isLast ? replies : [], idx === 0, afterClosureIds);
       });
 
       return html;
     }
 
-    function renderNode(msg, children, isRoot) {
+    function renderNode(msg, children, isRoot, afterClosureIds) {
+      const isAfterClosure = afterClosureIds && afterClosureIds.includes(msg.id);
+      const afterBadge = isAfterClosure ? '<span class="after-closure-badge">ПОСЛЕ ЗАКРЫТИЯ</span>' : '';
+
       let html = `<div class="tree-node">`;
       html += `<div class="node-card ${isRoot ? 'root' : 'reply'}">`;
       html += `<div class="node-header">`;
       html += `<span class="node-id">${escapeHtml(msg.id)}</span>`;
       html += `<span class="node-round">Round ${escapeHtml(msg.round)}</span>`;
-      html += `<span class="msg-kind kind-${escapeHtml(msg.kind)}">${escapeHtml(kindLabels[msg.kind] || msg.kind)}</span>`;
+      html += `<span class="msg-kind kind-${escapeHtml(msg.kind)}">${escapeHtml(kindLabels[msg.kind] || msg.kind)}</span>${afterBadge}`;
       html += `<span class="node-from">${escapeHtml(msg.from)}</span>`;
       html += `<span class="node-to">→ ${escapeHtml(msg.to)}</span>`;
       html += `<span class="node-time">${formatTime(msg.created_at)}</span>`;
       html += `</div>`;
       html += `<div class="node-text">${escapeHtml(msg.text)}</div>`;
+
+      // Метаданные, если есть
+      if (msg.meta && typeof msg.meta === 'object') {
+        const metaEntries = Object.entries(msg.meta);
+        if (metaEntries.length > 0) {
+          html += `<div class="node-meta">`;
+          metaEntries.forEach(([k, v]) => {
+            html += `<div class="meta-field"><strong>${escapeHtml(k)}:</strong> ${escapeHtml(String(v))}</div>`;
+          });
+          html += `</div>`;
+        }
+      }
+
       html += `</div>`;
 
       if (children.length > 0) {
         html += `<div class="node-children">`;
         children.forEach((child, i) => {
-          html += renderNode(child, [], false);
+          html += renderNode(child, [], false, afterClosureIds);
         });
         html += `</div>`;
       }

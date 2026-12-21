@@ -20,10 +20,11 @@ function computeThreadStatus(messages) {
 
     if (kind === 'closure-proposal' && status === 'open') {
       status = 'closure-pending';
-    } else if (kind === 'closure' && status === 'closure-pending') {
+    } else     if (kind === 'closure' && status === 'closure-pending') {
       status = 'closed';
       closedAt = msg.created_at;
       closedReached = true;
+      continue; // closure message itself is not "after closure"
     } else if (kind === 'critique' && status === 'closed') {
       status = 'closed-disputed';
     } else if (kind === 'reopen' && (status === 'closed' || status === 'closed-disputed')) {
@@ -31,6 +32,7 @@ function computeThreadStatus(messages) {
       closedAt = null;
       closedReached = false;
       afterClosureIds.length = 0;
+      continue; // reopen resets, don't add reopen message itself
     }
 
     if (closedReached && (status === 'closed' || status === 'closed-disputed')) {

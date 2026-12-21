@@ -72,9 +72,10 @@ function createMcpHandler({ store, readBody, sendJson }) {
               round: { type: 'integer', default: 1 },
               from: { type: 'string' },
               to: { type: 'string', default: 'all' },
-              kind: { type: 'string', default: 'claim' },
+              kind: { type: 'string', default: 'claim', description: 'Message kind: prompt | claim | critique | dm | synthesis | closure-proposal | closure | reopen' },
               status: { type: 'string', default: 'open' },
-              text: { type: 'string', description: 'Message text (required)' }
+              text: { type: 'string', description: 'Message text (required)' },
+              meta: { type: 'object', description: 'Optional metadata (e.g. grace_until, quorum_min)' }
             },
             required: ['text']
           }

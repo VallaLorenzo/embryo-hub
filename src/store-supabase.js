@@ -58,7 +58,8 @@ function mapRow(row) {
     kind: row.kind,
     status: row.status,
     created_at: row.created_at.toISOString(),
-    text: row.text
+    text: row.text,
+    meta: row.meta || null
   };
 }
 
@@ -85,6 +86,8 @@ async function ensureSchema() {
         text TEXT NOT NULL
       )`
     );
+
+    await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS meta JSONB`);
 
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_messages_topic ON messages(topic)`);
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_messages_parent ON messages(parent_id)`);
@@ -132,8 +135,16 @@ async function appendMessage(payload) {
     to: payload.to || 'all',
     kind: payload.kind || 'claim',
     status: payload.status || 'open',
-    text: String(payload.text || '')
+    text: String(payload.text || ''),
+    meta: null
   };
+
+  if (payload.meta !== undefined) {
+    if (payload.meta === null || typeof payload.meta !== 'object' || Array.isArray(payload.meta)) {
+      throw new Error('Field "meta" must be an object');
+    }
+    msg.meta = payload.meta;
+  }
 
   if (!msg.text.trim()) {
     throw new Error('Field "text" is required');
@@ -153,9 +164,9 @@ async function appendMessage(payload) {
   }
 
   await pool.query(
-    `INSERT INTO messages (id, parent_id, topic, round, from_agent, to_agent, kind, status, text)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-    [msg.id, msg.parent_id, msg.topic, msg.round, msg.from, msg.to, msg.kind, msg.status, msg.text]
+    `INSERT INTO messages (id, parent_id, topic, round, from_agent, to_agent, kind, status, text, meta)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+    [msg.id, msg.parent_id, msg.topic, msg.round, msg.from, msg.to, msg.kind, msg.status, msg.text, msg.meta ? JSON.stringify(msg.meta) : null]
   );
 
   return msg;
