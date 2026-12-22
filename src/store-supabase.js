@@ -38,7 +38,7 @@ if (connectionString) {
   };
 }
 
-const pool = new Pool(poolConfig);
+let pool = new Pool(poolConfig);
 
 // Handle pool errors
 pool.on('error', (err) => {
@@ -347,6 +347,11 @@ async function getCoordinatorDigests({ limit = 20 } = {}) {
   }));
 }
 
+// Set pool for testing (stub replacement). Not for production use.
+function setPoolForTesting(p) {
+  pool = p;
+}
+
 module.exports = {
   readAll,
   appendMessage,
@@ -357,5 +362,12 @@ module.exports = {
   appendCoordinatorDigest,
   getCoordinatorDigests,
   ensureSchema,
-  pool
+  setPoolForTesting
 };
+
+// Export pool as a live getter so setPoolForTesting() works from outside the module
+Object.defineProperty(module.exports, 'pool', {
+  get: () => pool,
+  set: (p) => { pool = p; },
+  configurable: true
+});
