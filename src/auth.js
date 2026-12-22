@@ -17,7 +17,7 @@ function loadAuthKeys() {
 }
 
 function hashKey(keyString) {
-  return crypto.createHash('sha256').update(keyString).digest('hex');
+  return crypto.createHash('sha256').update(keyString).digest(); // returns Buffer for timingSafeEqual
 }
 
 function keysEqual(provided, stored) {
