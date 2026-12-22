@@ -292,11 +292,13 @@ const server = http.createServer(async (req, res) => {
       }
       // B1: bind author to key — overwrite from with key's passport,
       // write authenticated_as and auth_key_id into meta (client-supplied values ignored)
-      payload.from = principal.passport;
-      if (!payload.meta || typeof payload.meta !== 'object' || Array.isArray(payload.meta)) {
-        payload.meta = {};
+      const isLegacy = principal.keyId === 'legacy-hub';
+      if (!isLegacy) payload.from = principal.passport;
+      if (!payload.meta || typeof payload.meta !== 'object' || Array.isArray(payload.meta)) payload.meta = {};
+      if (principal.keyId === 'coordinator-key' && !(typeof payload.meta.published_via === 'string' && payload.meta.published_via.trim())) {
+        return sendJson(res, 400, { error: 'meta.published_via is required with the coordinator key' });
       }
-      payload.meta.authenticated_as = principal.passport;
+      payload.meta.authenticated_as = isLegacy ? 'legacy-shared-key' : principal.passport;
       payload.meta.auth_key_id = principal.keyId;
       const saved = await store.appendMessage(payload);
       return sendJson(res, 201, saved);

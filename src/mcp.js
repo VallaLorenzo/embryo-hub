@@ -148,14 +148,16 @@ function createMcpHandler({ store, readBody, sendJson }) {
           throw new Error('message must be an object');
         }
         if (principal) {
-          // B1: from is bound to key's passport, client-supplied from is ignored
+          const isLegacy = principal.keyId === 'legacy-hub';
           const payload = { ...args.message };
-          payload.from = principal.passport;
-          // B1: write authenticated_as and auth_key_id into meta (overwrite client values)
-          if (!payload.meta || typeof payload.meta !== 'object' || Array.isArray(payload.meta)) {
-            payload.meta = {};
+          if (isLegacy) {
+            payload.from = (typeof payload.from === 'string' && payload.from.trim()) ? payload.from : requestAgent;
+            if (!payload.from) throw new Error('message.from is required with the shared key on /mcp');
+          } else {
+            payload.from = principal.passport;
           }
-          payload.meta.authenticated_as = principal.passport;
+          if (!payload.meta || typeof payload.meta !== 'object' || Array.isArray(payload.meta)) payload.meta = {};
+          payload.meta.authenticated_as = isLegacy ? 'legacy-shared-key' : principal.passport;
           payload.meta.auth_key_id = principal.keyId;
           const required = auth.requiresScope(payload.kind);
           if (required && !auth.hasScope(principal, required)) {
@@ -260,7 +262,8 @@ function createMcpHandler({ store, readBody, sendJson }) {
     const requestAgent = pathAgent || headerAgent || null;
 
     // B3: for /mcp/<name>, path segment must match principal's passport or alias → 403
-    if (pathAgent && principal) {
+    // legacy-hub and coordinator-key are exempt (shared keys can address any agent)
+    if (pathAgent && principal && principal.keyId !== 'legacy-hub' && principal.keyId !== 'coordinator-key') {
       if (!auth.agentMatchesPrincipal(pathAgent, principal)) {
         return sendJson(res, 403, rpcError(null, -32603, `Forbidden: agent "${pathAgent}" does not match key passport/alias`));
       }
