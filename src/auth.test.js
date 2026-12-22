@@ -223,5 +223,18 @@ test('agentMatchesPrincipal returns false for non-matching', async (t) => {
   assert.strictEqual(auth.agentMatchesPrincipal('gemini', p), false);
 });
 
+// --- regression: kind normalization must happen BEFORE the scope decision ---
+test('normalizeKind trims and lowercases', () => {
+  assert.strictEqual(auth.normalizeKind(' Canon-Accepted '), 'canon-accepted');
+  assert.strictEqual(auth.normalizeKind(null), '');
+});
+
+test('requiresScope: admin kinds are detected regardless of case/whitespace', () => {
+  for (const k of ['canon-accepted', 'CANON-ACCEPTED', 'canon-accepted ', ' Canon-Accepted', 'KEY-REVOKED', 'Passport-Register\t']) {
+    assert.strictEqual(auth.requiresScope(k), 'admin:coordinator', JSON.stringify(k));
+  }
+  assert.strictEqual(auth.requiresScope('Claim '), 'write');
+});
+
 // restore env after all tests
 test.after(() => restoreEnv());

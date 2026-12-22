@@ -133,7 +133,7 @@ async function appendMessage(payload) {
     round: Number.isInteger(payload.round) ? payload.round : 1,
     from: payload.from || 'coordinator',
     to: payload.to || 'all',
-    kind: String(payload.kind || 'claim').toLowerCase(),
+    kind: (String(payload.kind || '').trim().toLowerCase() || 'claim'),
     status: payload.status || 'open',
     text: String(payload.text || ''),
     meta: null

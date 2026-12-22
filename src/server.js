@@ -222,7 +222,7 @@ const server = http.createServer(async (req, res) => {
   const { pathname, searchParams } = url;
   
   // Serve static files for GET requests to non-API paths
-  if (req.method === 'GET' && !pathname.startsWith('/health') && !pathname.startsWith('/api') && !pathname.startsWith('/digests') && !pathname.startsWith('/mcp') && !pathname.startsWith('/messages') && !pathname.startsWith('/inbox/') && !pathname.startsWith('/thread/')) {
+  if (req.method === 'GET' && !pathname.startsWith('/health') && !pathname.startsWith('/whoami') && !pathname.startsWith('/api') && !pathname.startsWith('/digests') && !pathname.startsWith('/mcp') && !pathname.startsWith('/messages') && !pathname.startsWith('/inbox/') && !pathname.startsWith('/thread/')) {
     return serveStatic(req, res);
   }
 
@@ -297,6 +297,7 @@ const server = http.createServer(async (req, res) => {
     // 2. Добавление сообщения
     if (req.method === 'POST' && pathname === '/messages') {
       const payload = await readBody(req);
+      if (payload && typeof payload.kind === 'string') payload.kind = auth.normalizeKind(payload.kind);
       const scopeCheck = checkScope(principal, payload.kind);
       if (!scopeCheck.ok) {
         return sendJson(res, scopeCheck.status, { error: scopeCheck.error });

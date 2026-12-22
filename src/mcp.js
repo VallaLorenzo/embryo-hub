@@ -151,7 +151,7 @@ function createMcpHandler({ store, readBody, sendJson }) {
           const isLegacy = principal.keyId === 'legacy-hub';
           const payload = { ...args.message };
           // M1: normalize kind to lowercase (case-insensitive matching)
-          if (typeof payload.kind === 'string') payload.kind = payload.kind.toLowerCase();
+          if (typeof payload.kind === 'string') payload.kind = auth.normalizeKind(payload.kind);
           if (isLegacy) {
             payload.from = (typeof payload.from === 'string' && payload.from.trim()) ? payload.from : requestAgent;
             if (!payload.from) throw new Error('message.from is required with the shared key on /mcp');
@@ -172,7 +172,7 @@ function createMcpHandler({ store, readBody, sendJson }) {
           throw new Error('message.from is required on shared /mcp endpoint');
         }
         // M1: normalize kind to lowercase
-        if (typeof args.message.kind === 'string') args.message.kind = args.message.kind.toLowerCase();
+        if (typeof args.message.kind === 'string') args.message.kind = auth.normalizeKind(args.message.kind);
         const required = auth.requiresScope(args.message.kind);
         if (required && !auth.hasScope({ scopes: ['read', 'write', 'close:threads', 'admin:coordinator', 'write:digest'] }, required)) {
           throw new Error(`Forbidden: kind "${args.message.kind}" requires scope "${required}"`);

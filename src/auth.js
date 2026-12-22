@@ -94,11 +94,17 @@ function hasScope(principal, scope) {
   return principal && Array.isArray(principal.scopes) ? principal.scopes.includes(scope) : false;
 }
 
+// Return the normalized kind (trimmed, lowercased) for case-insensitive matching.
+function normalizeKind(kind) {
+  return String(kind == null ? '' : kind).trim().toLowerCase();
+}
+
 // Return the scope required for a given message kind, or null if none.
 // D3: closure/reopen require only ordinary write (no separate close:threads scope).
 // canon-accepted, passport-register, handoff-accept, key-issued, key-revoked -> admin:coordinator
 // closure-proposal and ordinary kinds -> write
-function requiresScope(kind) {
+function requiresScope(rawKind) {
+  const kind = normalizeKind(rawKind);
   const adminKinds = ['canon-accepted', 'passport-register', 'handoff-accept', 'key-issued', 'key-revoked'];
 
   if (adminKinds.includes(kind)) return 'admin:coordinator';
@@ -148,6 +154,7 @@ module.exports = {
   parsePrincipal,
   hasScope,
   requiresScope,
+  normalizeKind,
   parseLegacyKey,
   agentMatchesPrincipal
 };
