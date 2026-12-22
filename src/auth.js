@@ -38,7 +38,12 @@ function validateKey(providedKey) {
   if (parts.length !== 2) return null;
 
   const keyId = parts[0].slice(3); // strip 'ak_'
-  const keys = loadAuthKeys();
+  let keys;
+  try {
+    keys = loadAuthKeys();
+  } catch {
+    return null; // AUTH_KEYS invalid => no valid ak_* keys
+  }
   const stored = keys.find(k => k.id === keyId);
   if (!stored) return null;
 
