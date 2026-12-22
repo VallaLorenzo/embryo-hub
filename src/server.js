@@ -374,7 +374,13 @@ async function start() {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Embryo Hub listening on http://0.0.0.0:${PORT}`);
-    if (auth.loadAuthKeys().length > 0) {
+    let authKeysPresent;
+    try {
+      authKeysPresent = auth.loadAuthKeys().length > 0;
+    } catch {
+      authKeysPresent = true; // AUTH_KEYS configured but invalid => treat as present (fail-closed)
+    }
+    if (authKeysPresent) {
       console.log('🔐 API key authentication enabled (AUTH_KEYS)');
     } else if (API_KEY) {
       console.log('🔐 API key authentication enabled (HUB_API_KEY legacy)');

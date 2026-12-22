@@ -63,6 +63,10 @@
     }
     .message-list li:hover { background: #eef; border-color: #3498db; }
     .message-list li.selected { background: #d6eaff; border-color: #3498db; }
+    .thread-item { background: #fff; border: 2px solid #ddd; border-left: 4px solid #3498db; font-weight: 500; }
+    .thread-item:hover { background: #f0f7ff; border-color: #3498db; }
+    .thread-item.selected { background: #e3f2fd; border-color: #1565c0; }
+    .thread-preview { font-size: 0.8rem; color: #555; margin-top: 0.25rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .msg-meta { font-size: 0.75rem; color: #666; margin-bottom: 0.25rem; }
     .msg-text { font-size: 0.85rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .msg-kind { display: inline-block; padding: 0.1rem 0.4rem; border-radius: 3px; font-size: 0.7rem; text-transform: uppercase; }
@@ -193,9 +197,9 @@
   </div>
   <main>
     <aside class="sidebar">
-      <h2 id="sidebarTitle">Список сообщений</h2>
+      <h2 id="sidebarTitle">Ветки</h2>
       <div class="view-tabs">
-        <button class="tab active" id="viewMessages">Сообщения</button>
+        <button class="tab active" id="viewMessages">Ветки</button>
         <button class="tab" id="viewDigests">Дайджесты координатора</button>
       </div>
       <div class="filter-bar">
@@ -430,6 +434,28 @@
       });
     }
 
+    function computeThreadStatus(messages) {
+      const msgs = Array.isArray(messages) ? messages.slice() : [];
+      msgs.sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+      let status = 'open';
+      let closedReached = false;
+      for (const msg of msgs) {
+        const kind = msg.kind;
+        if (kind === 'closure-proposal' && status === 'open') {
+          status = 'closure-pending';
+        } else if (kind === 'closure' && status === 'closure-pending') {
+          status = 'closed';
+          closedReached = true;
+        } else if (kind === 'critique' && status === 'closed') {
+          status = 'closed-disputed';
+        } else if (kind === 'reopen' && (status === 'closed' || status === 'closed-disputed')) {
+          status = 'open';
+          closedReached = false;
+        }
+      }
+      return status;
+    }
+
     function populateFilters() {
       const topics = [...new Set(allMessages.map(m => m.topic).filter(Boolean))];
       const kinds = [...new Set(allMessages.map(m => m.kind).filter(Boolean))];
@@ -466,24 +492,78 @@
 
     function renderMessageList() {
       const list = document.getElementById('messageList');
-      const filtered = getFilteredMessages().sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+      // Группируем по корням (только корневые сообщения = ветки)
+      const roots = allMessages.filter(m => !m.parent_id);
+      // Вычисляем статус каждой ветки по всем её сообщениям
+      const statusByRoot = new Map();
+      allMessages.forEach(m => {
+        if (!m.parent_id) {
+          statusByRoot.set(m.id, 'open');
+        } else {
+          // Находим корень
+          let rootId = m.parent_id;
+          let visited = new Set();
+          while (rootId && !visited.has(rootId)) {
+            visited.add(rootId);
+            const parent = allMessages.find(mm => mm.id === rootId);
+            if (!parent || !parent.parent_id) break;
+            rootId = parent.parent_id;
+          }
+          if (rootId && statusByRoot.has(rootId)) {
+            const branchMsgs = allMessages.filter(mm => {
+              let cur = mm;
+              while (cur && cur.parent_id) {
+                cur = allMessages.find(mm2 => mm2.id === cur.parent_id);
+              }
+              return cur && cur.id === rootId;
+            });
+            statusByRoot.set(rootId, computeThreadStatus(branchMsgs));
+          }
+        }
+      });
+
+      const filtered = [...roots]
+        .filter(m => {
+          const topic = document.getElementById('topicFilter').value;
+          const kind = document.getElementById('kindFilter').value;
+          const status = document.getElementById('statusFilter').value;
+          const from = document.getElementById('fromFilter').value;
+          if (topic && m.topic !== topic) return false;
+          if (kind && m.kind !== kind) return false;
+          if (status && m.status !== status) return false;
+          if (from && m.from !== from) return false;
+          return true;
+        })
+        .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
 
       if (filtered.length === 0) {
-        list.innerHTML = '<li class="empty-state">Нет сообщений</li>';
+        list.innerHTML = '<li class="empty-state">Нет веток</li>';
         return;
       }
 
-      list.innerHTML = filtered.map(m => `
-        <li data-id="${escapeHtml(m.id)}" class="${selectedId === m.id ? 'selected' : ''}">
-          <div class="msg-meta">
-            <span class="msg-kind kind-${escapeHtml(m.kind)}">${escapeHtml(kindLabels[m.kind] || m.kind)}</span>
-            ${m.topic ? ` · ${escapeHtml(m.topic)}` : ''}
-            · Round ${escapeHtml(m.round)}
-            · ${escapeHtml(m.from)} → ${escapeHtml(m.to)}
-          </div>
-          <div class="msg-text">${escapeHtml(m.text)}</div>
-        </li>
-      `).join('');
+      const statusLabel = {
+        open: 'Открыта',
+        'closure-pending': 'Предложение закрыть',
+        closed: 'Закрыта',
+        'closed-disputed': 'Закрыта (спор)'
+      };
+      const statusClass = s => 'status-' + String(s).replace(/\./g, '-');
+
+      list.innerHTML = filtered.map(m => {
+        const tStatus = statusByRoot.get(m.id) || 'open';
+        return `
+          <li data-id="${escapeHtml(m.id)}" class="${selectedId === m.id ? 'selected' : ''} thread-item">
+            <div class="msg-meta">
+              <span class="msg-kind kind-${escapeHtml(m.kind)}">${escapeHtml(kindLabels[m.kind] || m.kind)}</span>
+              <span class="thread-status-badge ${statusClass(tStatus)}">${escapeHtml(statusLabel[tStatus] || tStatus)}</span>
+              ${m.topic ? ` · ${escapeHtml(m.topic)}` : ''}
+              · Round ${escapeHtml(m.round)}
+              · ${escapeHtml(m.from)} → ${escapeHtml(m.to)}
+            </div>
+            <div class="msg-text thread-preview">${escapeHtml(m.text)}</div>
+          </li>
+        `;
+      }).join('');
 
       list.querySelectorAll('li[data-id]').forEach(li => {
         li.addEventListener('click', () => selectMessage(li.dataset.id));
@@ -552,9 +632,12 @@
       if (closedAt) html += ` · закрыта ${formatTime(closedAt)}`;
       html += `</div>`;
 
-      chain.forEach((msg, idx) => {
-        const isLast = idx === chain.length - 1;
-        html += renderNode(msg, isLast ? replies : [], idx === 0, afterClosureIds);
+      chain.slice().reverse().forEach((msg, idx) => {
+        const originalIdx = chain.length - 1 - idx;
+        const isLast = originalIdx === chain.length - 1; // выбранный узел (последний в цепочке)
+        const isRoot = originalIdx === 0; // корень
+        const sortedReplies = [...replies].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+        html += renderNode(msg, isLast ? sortedReplies : [], isRoot, afterClosureIds);
       });
 
       return html;
