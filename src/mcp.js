@@ -12,6 +12,7 @@
 const SUPPORTED_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
+const auth = require('./auth');
 
 function createMcpHandler({ store, readBody, sendJson }) {
   const tools = [
@@ -117,7 +118,7 @@ function createMcpHandler({ store, readBody, sendJson }) {
     return null;
   }
 
-  async function callTool(name, args, requestAgent) {
+  async function callTool(name, args, principal) {
     args = args && typeof args === 'object' ? args : {};
     switch (name) {
       case 'hub_list_messages': {
@@ -130,7 +131,7 @@ function createMcpHandler({ store, readBody, sendJson }) {
         return { total: all.length, returned: Math.min(all.length, limit), messages: lastN(all, limit) };
       }
       case 'hub_get_inbox': {
-        const agent = String(args.agent || requestAgent || '').trim();
+        const agent = String(args.agent || (principal && principal.passport) || '').trim();
         if (!agent) throw new Error('agent is required');
         const all = await store.getInbox(agent, { since: args.since });
         const limit = clampLimit(args.limit);
@@ -146,12 +147,20 @@ function createMcpHandler({ store, readBody, sendJson }) {
         if (!args.message || typeof args.message !== 'object' || Array.isArray(args.message)) {
           throw new Error('message must be an object');
         }
-        if (requestAgent) {
-          const payload = Object.assign({ from: requestAgent }, args.message);
+        if (principal) {
+          const payload = Object.assign({ from: principal.passport }, args.message);
+          const required = auth.requiresScope(payload.kind);
+          if (required && !auth.hasScope(principal, required)) {
+            throw new Error(`Forbidden: kind "${payload.kind}" requires scope "${required}"`);
+          }
           return await store.appendMessage(payload);
         }
         if (typeof args.message.from !== 'string' || !args.message.from.trim()) {
           throw new Error('message.from is required on shared /mcp endpoint');
+        }
+        const required = auth.requiresScope(args.message.kind);
+        if (required && !auth.hasScope({ scopes: ['read', 'write', 'close:threads', 'admin:coordinator', 'write:digest'] }, required)) {
+          throw new Error(`Forbidden: kind "${args.message.kind}" requires scope "${required}"`);
         }
         return await store.appendMessage(args.message);
       }
@@ -168,7 +177,7 @@ function createMcpHandler({ store, readBody, sendJson }) {
   const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id: id === undefined ? null : id, error: { code, message } });
 
   // Returns a JSON-RPC response object, or null for notifications / client responses.
-  async function handleMessage(msg, requestAgent) {
+  async function handleMessage(msg, principal) {
     if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') {
       return rpcError(msg && msg.id, -32600, 'Invalid Request');
     }
@@ -202,7 +211,7 @@ function createMcpHandler({ store, readBody, sendJson }) {
           return rpcError(msg.id, -32602, `Unknown tool: ${name}`);
         }
         try {
-          const data = await callTool(name, msg.params.arguments, requestAgent);
+          const data = await callTool(name, msg.params.arguments, principal);
           return {
             jsonrpc: '2.0',
             id: msg.id,
@@ -221,7 +230,7 @@ function createMcpHandler({ store, readBody, sendJson }) {
     }
   }
 
-  return async function handleMcp(req, res) {
+  return async function handleMcp(req, res, principal) {
     if (req.method !== 'POST') {
       res.setHeader('Allow', 'POST');
       return sendJson(res, 405, { error: 'Use POST for MCP requests' });
@@ -234,15 +243,9 @@ function createMcpHandler({ store, readBody, sendJson }) {
     }
 
     const url = new URL(req.url, 'http://localhost');
-    let requestAgent;
-    try {
-      requestAgent = resolveAgent(url.pathname, req.headers);
-    } catch (err) {
-      return sendJson(res, 400, rpcError(null, -32700, err.message || 'Invalid agent name'));
-    }
 
     if (Array.isArray(body)) {
-      const out = (await Promise.all(body.map(msg => handleMessage(msg, requestAgent)))).filter(Boolean);
+      const out = (await Promise.all(body.map(msg => handleMessage(msg, principal)))).filter(Boolean);
       if (out.length === 0) {
         res.writeHead(202);
         return res.end();
@@ -250,7 +253,7 @@ function createMcpHandler({ store, readBody, sendJson }) {
       return sendJson(res, 200, out);
     }
 
-    const out = await handleMessage(body, requestAgent);
+    const out = await handleMessage(body, principal);
     if (!out) {
       res.writeHead(202);
       return res.end();

@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const store = require('./store-supabase');
 const { createMcpHandler } = require('./mcp');
+const auth = require('./auth');
 const handleMcp = createMcpHandler({ store, readBody, sendJson });
 
 const PORT = process.env.PORT || 3000;
@@ -77,22 +78,46 @@ function readBody(req) {
   });
 }
 
-// Check API key from Authorization header or query parameter
-function checkApiKey(req, searchParams) {
-  if (!API_KEY) return true; // No key configured = open access (dev mode)
-  
-  // Check Authorization: Bearer <key>
-  const auth = req.headers['authorization'];
-  if (auth && auth.startsWith('Bearer ')) {
-    const providedKey = auth.slice(7).trim();
-    if (providedKey === API_KEY) return true;
+// Auth: parse ak_* keys from headers, fallback to legacy HUB_API_KEY.
+// Returns { ok: true, principal } or { ok: false, status: 401, error }.
+function checkApiKey(req) {
+  const { pathname, searchParams } = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+
+  // Try new-style ak_* keys via parsePrincipal
+  const parsed = auth.parsePrincipal(req.headers, req.url);
+  if (parsed.ok) return { ok: true, principal: parsed.principal };
+
+  // Legacy HUB_API_KEY support during transition
+  const authKeysPresent = auth.loadAuthKeys().length > 0;
+  const API_KEY = process.env.HUB_API_KEY || '';
+  const providedKey = (req.headers['authorization'] && req.headers['authorization'].startsWith('Bearer '))
+    ? req.headers['authorization'].slice(7).trim()
+    : searchParams.get('api_key');
+
+  // Open mode: no AUTH_KEYS and no HUB_API_KEY → dev access
+  if (!authKeysPresent && !API_KEY) {
+    return { ok: true, principal: { id: 'dev', passport: 'dev', aliases: [], scopes: ['read', 'write', 'close:threads', 'admin:coordinator', 'write:digest'], keyId: 'dev' } };
   }
-  
-  // Check ?api_key= query parameter
-  const queryKey = searchParams.get('api_key');
-  if (queryKey && queryKey === API_KEY) return true;
-  
-  return false;
+
+  const legacy = auth.parseLegacyKey(providedKey, API_KEY, authKeysPresent);
+  if (legacy) return { ok: true, principal: legacy };
+
+  return { ok: false, status: 401, error: 'Unauthorized: valid API key required' };
+}
+
+// Check if principal has the scope required for a message kind.
+// Returns { ok: true } or { ok: false, status: 403, error }.
+function checkScope(principal, kind) {
+  const required = auth.requiresScope(kind);
+  if (!required) return { ok: true };
+  if (!auth.hasScope(principal, required)) {
+    return {
+      ok: false,
+      status: 403,
+      error: `Forbidden: kind "${kind}" requires scope "${required}"`
+    };
+  }
+  return { ok: true };
 }
 
 // Check coordinator API key (COORDINATOR_API_KEY, fail-closed: never falls back to HUB_API_KEY)
@@ -212,14 +237,16 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // API key required for all other endpoints
-    if (!checkApiKey(req, searchParams)) {
-      return sendJson(res, 401, { error: 'Unauthorized: valid API key required' });
+    // API key required for all other endpoints (new auth + legacy HUB_API_KEY)
+    const authResult = checkApiKey(req);
+    if (!authResult.ok) {
+      return sendJson(res, authResult.status, { error: authResult.error });
     }
+    const principal = authResult.principal;
 
-    // 7. Универсальный MCP-сервер (защищён HUB_API_KEY)
+    // 7. Универсальный MCP-сервер (защищён HUB_API_KEY / AUTH_KEYS)
     if (pathname === '/mcp' || pathname.startsWith('/mcp/')) {
-      return await handleMcp(req, res);
+      return await handleMcp(req, res, principal);
     }
 
     // 6. Дайджесты координатора (чтение, требует HUB_API_KEY)
@@ -232,6 +259,10 @@ const server = http.createServer(async (req, res) => {
     // 2. Добавление сообщения
     if (req.method === 'POST' && pathname === '/messages') {
       const payload = await readBody(req);
+      const scopeCheck = checkScope(principal, payload.kind);
+      if (!scopeCheck.ok) {
+        return sendJson(res, scopeCheck.status, { error: scopeCheck.error });
+      }
       const saved = await store.appendMessage(payload);
       return sendJson(res, 201, saved);
     }
@@ -294,10 +325,12 @@ async function start() {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Embryo Hub listening on http://0.0.0.0:${PORT}`);
-    if (API_KEY) {
-      console.log('🔐 API key authentication enabled');
+    if (auth.loadAuthKeys().length > 0) {
+      console.log('🔐 API key authentication enabled (AUTH_KEYS)');
+    } else if (API_KEY) {
+      console.log('🔐 API key authentication enabled (HUB_API_KEY legacy)');
     } else {
-      console.log('⚠️  No HUB_API_KEY set - running in open mode (dev)');
+      console.log('⚠️  No API key configured - running in open mode (dev)');
     }
     if (COORDINATOR_API_KEY) {
       console.log('👮 Coordinator API key authentication enabled');
