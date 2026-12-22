@@ -5,14 +5,16 @@ const crypto = require('crypto');
 // Parse AUTH_KEYS env var: JSON array of
 // {id, passport, aliases:[], key:"ak_<id>.<secret>", scopes:[...], expires_at|null}
 // Format: ak_<id>.<secret>, secret = crypto.randomBytes(32) hex
+// Throws if AUTH_KEYS is set but invalid JSON (fail-closed, B2).
 function loadAuthKeys() {
   const raw = process.env.AUTH_KEYS || '';
   if (!raw) return [];
   try {
     const arr = JSON.parse(raw);
-    return Array.isArray(arr) ? arr : [];
-  } catch {
-    return [];
+    if (!Array.isArray(arr)) throw new Error('AUTH_KEYS is not a JSON array');
+    return arr;
+  } catch (err) {
+    throw new Error('Invalid AUTH_KEYS env var: ' + err.message);
   }
 }
 
@@ -53,7 +55,8 @@ function validateKey(providedKey) {
     passport: stored.passport,
     aliases: stored.aliases || [],
     scopes: stored.scopes || [],
-    keyId: stored.id
+    keyId: stored.id,
+    authenticated_as: stored.passport
   };
 }
 
@@ -92,14 +95,12 @@ function hasScope(principal, scope) {
 }
 
 // Return the scope required for a given message kind, or null if none.
-// closure, reopen -> close:threads
+// D3: closure/reopen require only ordinary write (no separate close:threads scope).
 // canon-accepted, passport-register, handoff-accept, key-issued, key-revoked -> admin:coordinator
 // closure-proposal and ordinary kinds -> write
 function requiresScope(kind) {
-  const closeKinds = ['closure', 'reopen'];
   const adminKinds = ['canon-accepted', 'passport-register', 'handoff-accept', 'key-issued', 'key-revoked'];
 
-  if (closeKinds.includes(kind)) return 'close:threads';
   if (adminKinds.includes(kind)) return 'admin:coordinator';
   return 'write';
 }
@@ -130,6 +131,15 @@ function parseLegacyKey(providedKey, apiKey, authKeysPresent) {
   };
 }
 
+// Check that path/header agent matches principal's passport or alias (B3).
+// Returns true if allowed, false if 403 should be returned.
+function agentMatchesPrincipal(pathAgent, principal) {
+  if (!principal) return false;
+  if (pathAgent === principal.passport) return true;
+  if (Array.isArray(principal.aliases) && principal.aliases.includes(pathAgent)) return true;
+  return false;
+}
+
 module.exports = {
   loadAuthKeys,
   hashKey,
@@ -138,5 +148,6 @@ module.exports = {
   parsePrincipal,
   hasScope,
   requiresScope,
-  parseLegacyKey
+  parseLegacyKey,
+  agentMatchesPrincipal
 };

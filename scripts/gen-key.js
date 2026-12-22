@@ -12,7 +12,7 @@ const scopesArg = process.argv[3] || 'read,write';
 
 if (!passport) {
   console.error('Usage: node scripts/gen-key.js <passport> <scope1,scope2,...>');
-  console.error('Example: node scripts/gen-key.js nemotron read,write,close:threads');
+  console.error('Example: node scripts/gen-key.js nemotron read,write');
   process.exit(1);
 }
 

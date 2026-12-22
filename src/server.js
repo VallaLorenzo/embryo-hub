@@ -80,27 +80,54 @@ function readBody(req) {
 
 // Auth: parse ak_* keys from headers, fallback to legacy HUB_API_KEY.
 // Returns { ok: true, principal } or { ok: false, status: 401, error }.
+// B2: invalid non-empty AUTH_KEYS => deny-all (not silent open mode).
 function checkApiKey(req) {
   const { pathname, searchParams } = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
 
   // Try new-style ak_* keys via parsePrincipal
-  const parsed = auth.parsePrincipal(req.headers, req.url);
+  let parsed;
+  try {
+    parsed = auth.parsePrincipal(req.headers, req.url);
+  } catch (err) {
+    // AUTH_KEYS is configured but invalid JSON => fail-closed
+    return { ok: false, status: 401, error: 'Unauthorized: server authentication misconfigured' };
+  }
   if (parsed.ok) return { ok: true, principal: parsed.principal };
 
   // Legacy HUB_API_KEY support during transition
-  const authKeysPresent = auth.loadAuthKeys().length > 0;
+  let authKeysPresent;
+  try {
+    authKeysPresent = auth.loadAuthKeys().length > 0;
+  } catch {
+    authKeysPresent = true; // AUTH_KEYS configured but invalid => treat as present (fail-closed)
+  }
   const API_KEY = process.env.HUB_API_KEY || '';
   const providedKey = (req.headers['authorization'] && req.headers['authorization'].startsWith('Bearer '))
     ? req.headers['authorization'].slice(7).trim()
     : searchParams.get('api_key');
 
-  // Open mode: no AUTH_KEYS and no HUB_API_KEY → dev access
-  if (!authKeysPresent && !API_KEY) {
+  // Open mode only when NO AUTH_KEYS and NO HUB_API_KEY configured
+  if (!authKeysPresent && !API_KEY && !process.env.COORDINATOR_API_KEY) {
     return { ok: true, principal: { id: 'dev', passport: 'dev', aliases: [], scopes: ['read', 'write', 'close:threads', 'admin:coordinator', 'write:digest'], keyId: 'dev' } };
   }
 
   const legacy = auth.parseLegacyKey(providedKey, API_KEY, authKeysPresent);
   if (legacy) return { ok: true, principal: legacy };
+
+  // S2: COORDINATOR_API_KEY also works on non-coordinator endpoints as admin
+  if (process.env.COORDINATOR_API_KEY && providedKey === process.env.COORDINATOR_API_KEY) {
+    return {
+      ok: true,
+      principal: {
+        id: 'coordinator-key',
+        passport: 'coordinator',
+        aliases: [],
+        scopes: ['read', 'write', 'admin:coordinator', 'write:digest'],
+        keyId: 'coordinator-key',
+        authenticated_as: 'coordinator'
+      }
+    };
+  }
 
   return { ok: false, status: 401, error: 'Unauthorized: valid API key required' };
 }
@@ -263,6 +290,14 @@ const server = http.createServer(async (req, res) => {
       if (!scopeCheck.ok) {
         return sendJson(res, scopeCheck.status, { error: scopeCheck.error });
       }
+      // B1: bind author to key — overwrite from with key's passport,
+      // write authenticated_as and auth_key_id into meta (client-supplied values ignored)
+      payload.from = principal.passport;
+      if (!payload.meta || typeof payload.meta !== 'object' || Array.isArray(payload.meta)) {
+        payload.meta = {};
+      }
+      payload.meta.authenticated_as = principal.passport;
+      payload.meta.auth_key_id = principal.keyId;
       const saved = await store.appendMessage(payload);
       return sendJson(res, 201, saved);
     }
