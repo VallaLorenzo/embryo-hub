@@ -17,7 +17,7 @@ if (!passport) {
 }
 
 const scopes = scopesArg.split(',').map(s => s.trim()).filter(Boolean);
-const id = `ak_${passport}`;
+const id = passport;
 const secret = crypto.randomBytes(32).toString('hex');
 const key = `ak_${id}.${secret}`;
 

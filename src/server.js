@@ -106,8 +106,8 @@ function checkApiKey(req) {
     ? req.headers['authorization'].slice(7).trim()
     : searchParams.get('api_key');
 
-  // Open mode only when NO AUTH_KEYS and NO HUB_API_KEY configured
-  if (!authKeysPresent && !API_KEY && !process.env.COORDINATOR_API_KEY) {
+  // Open mode only when NO AUTH_KEYS and NO HUB_API_KEY AND explicit HUB_ALLOW_OPEN=1
+  if (!authKeysPresent && !API_KEY && !process.env.COORDINATOR_API_KEY && process.env.HUB_ALLOW_OPEN === '1') {
     return { ok: true, principal: { id: 'dev', passport: 'dev', aliases: [], scopes: ['read', 'write', 'close:threads', 'admin:coordinator', 'write:digest'], keyId: 'dev' } };
   }
 
@@ -281,6 +281,17 @@ const server = http.createServer(async (req, res) => {
       const limit = searchParams.get('limit');
       const list = await store.getCoordinatorDigests({ limit });
       return sendJson(res, 200, { count: list.length, digests: list });
+    }
+
+    // S3: whoami — информация о текущем ключе/ principal (требует авторизацию)
+    if (req.method === 'GET' && pathname === '/whoami') {
+      return sendJson(res, 200, {
+        id: principal.keyId,
+        passport: principal.passport,
+        aliases: principal.aliases || [],
+        scopes: principal.scopes || [],
+        authenticated_as: principal.authenticated_as || principal.passport
+      });
     }
 
     // 2. Добавление сообщения

@@ -91,7 +91,7 @@ function parsePrincipal(headers, url) {
 }
 
 function hasScope(principal, scope) {
-  return principal && Array.isArray(principal.scopes) && principal.scopes.includes(scope);
+  return principal && Array.isArray(principal.scopes) ? principal.scopes.includes(scope) : false;
 }
 
 // Return the scope required for a given message kind, or null if none.
