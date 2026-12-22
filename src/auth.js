@@ -24,7 +24,7 @@ function keysEqual(provided, stored) {
   const a = hashKey(provided);
   const b = hashKey(stored);
   if (a.length !== b.length) return false;
-  return crypto.timingEqual(a, b);
+  return crypto.timingSafeEqual(a, b);
 }
 
 // Validate an ak_* key string against AUTH_KEYS.
