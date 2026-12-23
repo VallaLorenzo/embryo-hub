@@ -161,5 +161,11 @@ module.exports = {
   requiresScope,
   normalizeKind,
   parseLegacyKey,
-  agentMatchesPrincipal
+  agentMatchesPrincipal,
+  isProtectedKind
 };
+
+function isProtectedKind(kind) {
+  const k = normalizeKind(kind);
+  return k === 'invite-issued' || k === 'invite-redeemed' || k === 'onboarding-request' || k === 'onboarding-approved';
+}

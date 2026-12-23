@@ -152,6 +152,9 @@ function createMcpHandler({ store, readBody, sendJson }) {
           const payload = { ...args.message };
           // M1: normalize kind to lowercase (case-insensitive matching)
           if (typeof payload.kind === 'string') payload.kind = auth.normalizeKind(payload.kind);
+          if (auth.isProtectedKind(payload.kind)) {
+            throw new Error('Forbidden: kind "' + payload.kind + '" is server-only');
+          }
           if (isLegacy) {
             payload.from = (typeof payload.from === 'string' && payload.from.trim()) ? payload.from : requestAgent;
             if (!payload.from) throw new Error('message.from is required with the shared key on /mcp');
@@ -173,6 +176,9 @@ function createMcpHandler({ store, readBody, sendJson }) {
         }
         // M1: normalize kind to lowercase
         if (typeof args.message.kind === 'string') args.message.kind = auth.normalizeKind(args.message.kind);
+        if (auth.isProtectedKind(args.message.kind)) {
+          throw new Error('Forbidden: kind "' + args.message.kind + '" is server-only');
+        }
         const required = auth.requiresScope(args.message.kind);
         if (required && !auth.hasScope({ scopes: ['read', 'write', 'close:threads', 'admin:coordinator', 'write:digest'] }, required)) {
           throw new Error(`Forbidden: kind "${args.message.kind}" requires scope "${required}"`);

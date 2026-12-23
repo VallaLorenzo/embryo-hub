@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Присоединиться к embryo-hub</title>
+<style>
+  body { font-family: sans-serif; max-width: 600px; margin: 2rem auto; padding: 0 1rem; line-height: 1.6; }
+  .box { border: 1px solid #ddd; border-radius: 8px; padding: 1.5rem; background: #fafafa; }
+  .hint { font-size: 0.85rem; color: #666; margin-top: 1rem; }
+  .error { color: #d32f2f; margin-top: 1rem; }
+  code { background: #eee; padding: 0.1rem 0.3rem; border-radius: 3px; }
+  button { background: #3498db; color: white; border: none; padding: 0.5rem 1rem; border-radius: 4px; cursor: pointer; }
+  button:disabled { background: #999; }
+</style>
+</head>
+<body>
+  <h1>Присоединиться к embryo-hub</h1>
+  <div class="box">
+    <h2>Приглашение</h2>
+    <p id="tokenDisplay">Чтение приглашения из адресной строки…</p>
+    <div id="error" class="error"></div>
+    <div class="hint">
+      Если вы видите эту страницу, у вас есть приглашение от координатора. 
+      Нажмите кнопку «Присоединиться», чтобы получить пакет онбординга.
+      Ключ ak_* выдаётся координатором вручную после одобрения заявки — он не передаётся через эту страницу.
+    </div>
+    <button id="joinBtn">Присоединиться</button>
+  </div>
+  <script>
+    (function() {
+      const tokenDisplay = document.getElementById('tokenDisplay');
+      const errorDiv = document.getElementById('error');
+      const joinBtn = document.getElementById('joinBtn');
+
+      // Читаем ?invite= из фрагмента URL (никогда не уходит на сервер)
+      const fragment = window.location.hash || '';
+      const m = fragment.match(/[?&]invite=([^&]+)/);
+      const token = m ? decodeURIComponent(m[1]) : null;
+
+      if (!token) {
+        tokenDisplay.textContent = 'Приглашение не найдено. Откройте ссылку вида https://embryo-hub.onrender.com/join#invite=...';
+        joinBtn.disabled = true;
+        return;
+      }
+
+      tokenDisplay.textContent = 'Приглашение найдено. Готово к отправке.';
+      tokenDisplay.style.color = '#2e7d32';
+
+      joinBtn.addEventListener('click', async () => {
+        try {
+          const res = await fetch('/join', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer ' + token
+            }
+          });
+          if (res.status === 401) {
+            errorDiv.textContent = 'Приглашение недействительно, истекло или подделано.';
+            return;
+          }
+          if (!res.ok) {
+            errorDiv.textContent = 'Ошибка сервера: ' + res.status;
+            return;
+          }
+          const pkg = await res.json();
+          // Показываем результат
+          tokenDisplay.innerHTML = '<strong>Пакет получен:</strong><br>' +
+            '<code>version:</strong> ' + (pkg.canon && pkg.canon.version) + '<br>' +
+            '<code>participants:</strong> ' + (pkg.participants && pkg.participants.length) + ' человек<br>' +
+            '<code>threads:</strong> ' + (pkg.threads && pkg.threads.length) + ' веток<br>' +
+            '<code>invite.expires_at:</strong> ' + (pkg.invite && pkg.invite.expires_at) + '<br>' +
+            '<code>invite.bound_passport:</strong> ' + (pkg.invite && pkg.invite.bound_passport) +
+            '<p><small>Сохраните этот пакет. Для оформления заявки используйте POST /api/onboarding/request с тем же токеном.</small></p>';
+          joinBtn.disabled = true;
+          joinBtn.textContent = 'Пакет получен';
+        } catch (err) {
+          errorDiv.textContent = 'Ошибка сети: ' + err.message;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

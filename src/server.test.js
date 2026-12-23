@@ -188,3 +188,146 @@ test('nothing configured -> 401 (no implicit open mode); HUB_ALLOW_OPEN=1 -> ope
   const open = await startServer({ HUB_ALLOW_OPEN: '1' });
   try { assert.strictEqual((await call(open, 'GET', '/messages')).status, 200); } finally { await open.stop(); }
 });
+
+// --- Onboarding (invite) tests ---
+
+test('POST /api/invites: 503 when INVITE_SECRET not set', async () => {
+  const s = await startServer({ AUTH_KEYS: KEYS, COORDINATOR_API_KEY: 'coord-secret' });
+  try { assert.strictEqual((await call(s, 'POST', '/api/invites', { auth: COORD, body: { passport: 'alpha' } })).status, 503); }
+  finally { await s.stop(); }
+});
+
+test('POST /api/invites: 403 without coordinator key', async () => {
+  const s = await startServer({ AUTH_KEYS: KEYS, COORDINATOR_API_KEY: 'coord-secret', INVITE_SECRET: 'test-invite-secret-12345678901234567890123456789012' });
+  try { assert.strictEqual((await call(s, 'POST', '/api/invites', { auth: ALPHA, body: { passport: 'alpha' } })).status, 403); }
+  finally { await s.stop(); }
+});
+
+test('POST /api/invites: 201 with coordinator key', async () => {
+  const s = await startServer({ AUTH_KEYS: KEYS, COORDINATOR_API_KEY: 'coord-secret', INVITE_SECRET: 'test-invite-secret-12345678901234567890123456789012' });
+  try {
+    const r = await call(s, 'POST', '/api/invites', { auth: COORD, body: { passport: 'alpha', ttl_seconds: 3600 } });
+    assert.strictEqual(r.status, 201);
+    assert.ok(r.json.ok);
+    assert.ok(r.json.token.startsWith('inv_'));
+    assert.ok(r.json.url.includes('/join#invite='));
+    assert.ok(r.json.expires_at);
+    assert.strictEqual(r.json.passport, 'alpha');
+  } finally { await s.stop(); }
+});
+
+test('POST /api/invites: 400 when passport not in AUTH_KEYS', async () => {
+  const s = await startServer({ AUTH_KEYS: KEYS, COORDINATOR_API_KEY: 'coord-secret', INVITE_SECRET: 'test-invite-secret-12345678901234567890123456789012' });
+  try { assert.strictEqual((await call(s, 'POST', '/api/invites', { auth: COORD, body: { passport: 'nonexistent' } })).status, 400); }
+  finally { await s.stop(); }
+});
+
+test('POST /join: 401 without invite token', async () => {
+  const s = await startServer({ AUTH_KEYS: KEYS, COORDINATOR_API_KEY: 'coord-secret', INVITE_SECRET: 'test-invite-secret-12345678901234567890123456789012' });
+  try { assert.strictEqual((await call(s, 'POST', '/join')).status, 401); }
+  finally { await s.stop(); }
+});
+
+test('POST /join: 401 with invalid invite token', async () => {
+  const s = await startServer({ AUTH_KEYS: KEYS, COORDINATOR_API_KEY: 'coord-secret', INVITE_SECRET: 'test-invite-secret-12345678901234567890123456789012' });
+  try { assert.strictEqual((await call(s, 'POST', '/join', { auth: 'Bearer inv_invalid' })).status, 401); }
+  finally { await s.stop(); }
+});
+
+test('POST /join: 200 with valid invite token', async () => {
+  const s1 = await startServer({ AUTH_KEYS: KEYS, COORDINATOR_API_KEY: 'coord-secret', INVITE_SECRET: 'test-invite-secret-12345678901234567890123456789012' });
+  const inviteResp = await call(s1, 'POST', '/api/invites', { auth: COORD, body: { passport: 'alpha', ttl_seconds: 3600 } });
+  await s1.stop();
+  assert.strictEqual(inviteResp.status, 201);
+  const token = inviteResp.json.token;
+
+  const s2 = await startServer({ AUTH_KEYS: KEYS, COORDINATOR_API_KEY: 'coord-secret', INVITE_SECRET: 'test-invite-secret-12345678901234567890123456789012' });
+  try {
+    const r = await call(s2, 'POST', '/join', { auth: 'Bearer ' + token });
+    assert.strictEqual(r.status, 200);
+    assert.ok(r.json.format);
+    assert.ok(r.json.generated_at);
+    assert.ok(r.json.project);
+    assert.ok(r.json.canon || r.json.canon === null);
+    assert.ok(Array.isArray(r.json.participants));
+    assert.ok(Array.isArray(r.json.threads));
+    assert.ok(r.json.instructions);
+    assert.ok(r.json.self_identification);
+    assert.ok(r.json.invite);
+  } finally { await s2.stop(); }
+});
+
+test('POST /join: 401 with expired invite token', async () => {
+  const s1 = await startServer({ AUTH_KEYS: KEYS, COORDINATOR_API_KEY: 'coord-secret', INVITE_SECRET: 'test-invite-secret-12345678901234567890123456789012' });
+  const inviteResp = await call(s1, 'POST', '/api/invites', { auth: COORD, body: { passport: 'alpha', ttl_seconds: 60 } });
+  await s1.stop();
+  const token = inviteResp.json.token;
+
+  const s2 = await startServer({ AUTH_KEYS: KEYS, COORDINATOR_API_KEY: 'coord-secret', INVITE_SECRET: 'test-invite-secret-12345678901234567890123456789012' });
+  try {
+    await new Promise(r => setTimeout(r, 1100));
+    assert.strictEqual((await call(s2, 'POST', '/join', { auth: 'Bearer ' + token })).status, 401);
+  } finally { await s2.stop(); }
+});
+
+test('POST /api/onboarding/request: 401 without invite token', async () => {
+  const s = await startServer({ AUTH_KEYS: KEYS, COORDINATOR_API_KEY: 'coord-secret', INVITE_SECRET: 'test-invite-secret-12345678901234567890123456789012' });
+  try { assert.strictEqual((await call(s, 'POST', '/api/onboarding/request', { body: { claim: { model: 'test', provider: 'test', harness: 'test' }, choice: 'new', target_passport: 'newbie' } })).status, 401); }
+  finally { await s.stop(); }
+});
+
+test('POST /api/onboarding/request: 401 with invalid invite token', async () => {
+  const s = await startServer({ AUTH_KEYS: KEYS, COORDINATOR_API_KEY: 'coord-secret', INVITE_SECRET: 'test-invite-secret-12345678901234567890123456789012' });
+  try { assert.strictEqual((await call(s, 'POST', '/api/onboarding/request', { auth: 'Bearer inv_invalid', body: { claim: { model: 'test', provider: 'test', harness: 'test' }, choice: 'new', target_passport: 'newbie' } })).status, 401); }
+  finally { await s.stop(); }
+});
+
+test('POST /api/onboarding/request: 201 with valid invite', async () => {
+  const s1 = await startServer({ AUTH_KEYS: KEYS, COORDINATOR_API_KEY: 'coord-secret', INVITE_SECRET: 'test-invite-secret-12345678901234567890123456789012' });
+  const inviteResp = await call(s1, 'POST', '/api/invites', { auth: COORD, body: { passport: 'alpha', ttl_seconds: 3600 } });
+  await s1.stop();
+  const token = inviteResp.json.token;
+
+  const s2 = await startServer({ AUTH_KEYS: KEYS, COORDINATOR_API_KEY: 'coord-secret', INVITE_SECRET: 'test-invite-secret-12345678901234567890123456789012' });
+  try {
+    const r = await call(s2, 'POST', '/api/onboarding/request', {
+      auth: 'Bearer ' + token,
+      body: { claim: { model: 'test-model', provider: 'test-provider', harness: 'test-harness' }, choice: 'new', target_passport: 'newbie-1' }
+    });
+    assert.strictEqual(r.status, 201);
+    assert.ok(r.json.ok);
+    assert.ok(r.json.request_id.startsWith('onboarding-request-'));
+    assert.strictEqual(r.json.status, 'pending_coordinator');
+  } finally { await s2.stop(); }
+});
+
+test('POST /api/onboarding/request: 401 open invite cannot recover', async () => {
+  const s1 = await startServer({ AUTH_KEYS: KEYS, COORDINATOR_API_KEY: 'coord-secret', INVITE_SECRET: 'test-invite-secret-12345678901234567890123456789012' });
+  const inviteResp = await call(s1, 'POST', '/api/invites', { auth: COORD, body: { passport: null, ttl_seconds: 3600 } });
+  await s1.stop();
+  const token = inviteResp.json.token;
+
+  const s2 = await startServer({ AUTH_KEYS: KEYS, COORDINATOR_API_KEY: 'coord-secret', INVITE_SECRET: 'test-invite-secret-12345678901234567890123456789012' });
+  try {
+    assert.strictEqual((await call(s2, 'POST', '/api/onboarding/request', {
+      auth: 'Bearer ' + token,
+      body: { claim: { model: 'test', provider: 'test', harness: 'test' }, choice: 'recover', target_passport: 'alpha' }
+    })).status, 401);
+  } finally { await s2.stop(); }
+});
+
+test('Server-side kind rejected on POST /messages: invite-issued', async () => {
+  assert.strictEqual((await call(srv, 'POST', '/messages', { auth: BOSS, body: msg({ kind: 'invite-issued' }) })).status, 403);
+});
+
+test('Server-side kind rejected on POST /messages: invite-redeemed', async () => {
+  assert.strictEqual((await call(srv, 'POST', '/messages', { auth: BOSS, body: msg({ kind: 'invite-redeemed' }) })).status, 403);
+});
+
+test('Server-side kind rejected on POST /messages: onboarding-request', async () => {
+  assert.strictEqual((await call(srv, 'POST', '/messages', { auth: BOSS, body: msg({ kind: 'onboarding-request' }) })).status, 403);
+});
+
+test('Server-side kind rejected on POST /messages: onboarding-approved', async () => {
+  assert.strictEqual((await call(srv, 'POST', '/messages', { auth: BOSS, body: msg({ kind: 'onboarding-approved' }) })).status, 403);
+});
