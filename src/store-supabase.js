@@ -124,8 +124,7 @@ async function readAll() {
   return result.rows.map(mapRow);
 }
 
-async function appendMessage(payload) {
-  await ensureSchema();
+function normalizeMessage(payload) {
   const msg = {
     id: payload.id || `msg_${crypto.randomBytes(4).toString('hex')}`,
     parent_id: payload.parent_id || null,
@@ -152,6 +151,20 @@ async function appendMessage(payload) {
   for (const key of ['id', 'topic', 'from', 'to', 'kind', 'status']) {
     if (typeof msg[key] !== 'string') throw new Error(`Field "${key}" must be a string`);
   }
+  return msg;
+}
+
+const INSERT_SQL =
+  `INSERT INTO messages (id, parent_id, topic, round, from_agent, to_agent, kind, status, text, meta)
+   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`;
+
+function insertParams(msg) {
+  return [msg.id, msg.parent_id, msg.topic, msg.round, msg.from, msg.to, msg.kind, msg.status, msg.text, msg.meta ? JSON.stringify(msg.meta) : null];
+}
+
+async function appendMessage(payload) {
+  await ensureSchema();
+  const msg = normalizeMessage(payload);
 
   // Check duplicate id
   const existing = await pool.query('SELECT id FROM messages WHERE id = $1', [msg.id]);
@@ -163,13 +176,36 @@ async function appendMessage(payload) {
     if (parent.rows.length === 0) throw new Error(`Unknown parent_id: ${msg.parent_id}`);
   }
 
-  await pool.query(
-    `INSERT INTO messages (id, parent_id, topic, round, from_agent, to_agent, kind, status, text, meta)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-    [msg.id, msg.parent_id, msg.topic, msg.round, msg.from, msg.to, msg.kind, msg.status, msg.text, msg.meta ? JSON.stringify(msg.meta) : null]
-  );
+  await pool.query(INSERT_SQL, insertParams(msg));
 
   return msg;
+}
+
+// Insert several messages atomically in one DB transaction: all or nothing.
+// Used by onboarding: invite-redeemed-<nonce> + onboarding-request-<nonce>.
+async function appendMessages(payloads) {
+  await ensureSchema();
+  const msgs = payloads.map(normalizeMessage);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const msg of msgs) {
+      const existing = await client.query('SELECT id FROM messages WHERE id = $1', [msg.id]);
+      if (existing.rows.length > 0) throw new Error(`Duplicate id: ${msg.id}`);
+      if (msg.parent_id) {
+        const parent = await client.query('SELECT id FROM messages WHERE id = $1', [msg.parent_id]);
+        if (parent.rows.length === 0) throw new Error(`Unknown parent_id: ${msg.parent_id}`);
+      }
+      await client.query(INSERT_SQL, insertParams(msg));
+    }
+    await client.query('COMMIT');
+    return msgs;
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) { /* ignore rollback failure */ }
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 async function getThread(targetId) {
@@ -355,6 +391,7 @@ function setPoolForTesting(p) {
 module.exports = {
   readAll,
   appendMessage,
+  appendMessages,
   getThread,
   filterMessages,
   getInbox,

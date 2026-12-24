@@ -1,6 +1,7 @@
 require('dotenv').config();
 
 const http = require('http');
+const net = require('net');
 const { URL } = require('url');
 const fs = require('fs');
 const path = require('path');
@@ -17,27 +18,52 @@ const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const API_KEY = process.env.HUB_API_KEY || '';
 const COORDINATOR_API_KEY = process.env.COORDINATOR_API_KEY || '';
 const INVITE_SECRET = process.env.INVITE_SECRET || '';
+// Public base URL for invite links (never derived from the client-supplied Host header)
+const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || 'https://embryo-hub.onrender.com').replace(/\/+$/, '');
 
-// Rate limit (best effort, in-memory): max 5 requests per 60 seconds per IP
+// Rate limit (best effort, in-memory): max 5 requests per 60 seconds per client key
 const rateLimitMap = new Map();
 const RATE_LIMIT_MAX = 5;
 const RATE_LIMIT_WINDOW = 60000;
+const RATE_LIMIT_MAX_KEYS = 5000;
 
-function checkRateLimit(ip) {
+// Drop expired entries so the map cannot grow without bound.
+function sweepRateLimit(now) {
+  for (const [key, entry] of rateLimitMap) {
+    if (now > entry.resetAt) rateLimitMap.delete(key);
+  }
+  while (rateLimitMap.size > RATE_LIMIT_MAX_KEYS) {
+    const oldest = rateLimitMap.keys().next().value;
+    rateLimitMap.delete(oldest);
+  }
+}
+
+function checkRateLimit(key) {
   const now = Date.now();
-  const entry = rateLimitMap.get(ip) || { count: 0, resetAt: now + RATE_LIMIT_WINDOW };
-  if (now > entry.resetAt) {
-    entry.count = 1;
-    entry.resetAt = now + RATE_LIMIT_WINDOW;
-    rateLimitMap.set(ip, entry);
+  sweepRateLimit(now);
+  const entry = rateLimitMap.get(key);
+  if (!entry || now > entry.resetAt) {
+    rateLimitMap.set(key, { count: 1, resetAt: now + RATE_LIMIT_WINDOW });
     return true;
   }
   if (entry.count >= RATE_LIMIT_MAX) {
     return false;
   }
   entry.count++;
-  rateLimitMap.set(ip, entry);
   return true;
+}
+
+// Client key for rate limiting. Do not use the raw X-Forwarded-For as the map key
+// (client-controlled): take the last hop added by the reverse proxy if it is a valid IP,
+// otherwise fall back to the socket address.
+function rateLimitKey(req) {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.length > 0 && xff.length <= 1024) {
+    const parts = xff.split(',').map(s => s.trim()).filter(Boolean);
+    const last = parts[parts.length - 1];
+    if (last && net.isIP(last)) return last;
+  }
+  return (req.socket && req.socket.remoteAddress) || 'unknown';
 }
 
 const MIME_TYPES = {
@@ -267,43 +293,74 @@ function buildBootstrapPackage(state) {
   };
 }
 
-function buildOnboardingPackage(boundPassport) {
-  const all = store.readAll();
-  // Find the last canon-accepted message
+// Canon projection for the onboarding package (strict whitelist):
+// only the latest canon-accepted message; its text is taken from the message referenced
+// by meta.proposal_id and must match meta.content_sha256. A canon proposal is never
+// returned unless a canon-accepted record confirms its exact content.
+// Returns { ok: true, canon } or { ok: false, error }.
+function projectCanon(all) {
   const canonMessages = all.filter(m => m.kind === 'canon-accepted')
     .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-  let canon = null;
-  if (canonMessages.length > 0) {
-    const latest = canonMessages[0];
-    const text = latest.text || '';
-    const hash = crypto.createHash('sha256').update(text, 'utf8').digest('hex');
-    const meta = latest.meta || {};
-    if (meta.content_sha256 && meta.content_sha256 === hash) {
-      canon = {
-        version: meta.version || '0.1.1',
-        accepted_id: latest.id,
-        proposal_id: meta.proposal_id || null,
-        content_sha256: meta.content_sha256,
-        text: text
-      };
-    }
+  if (canonMessages.length === 0) return { ok: false, error: 'canon-accepted message is missing' };
+  const latest = canonMessages[0];
+  const meta = latest.meta || {};
+  if (typeof meta.proposal_id !== 'string' || !meta.proposal_id.trim()) {
+    return { ok: false, error: 'canon-accepted has no proposal_id' };
   }
+  const proposal = all.find(m => m.id === meta.proposal_id);
+  if (!proposal || typeof proposal.text !== 'string' || !proposal.text.trim()) {
+    return { ok: false, error: 'canon proposal message is missing' };
+  }
+  const hash = crypto.createHash('sha256').update(proposal.text, 'utf8').digest('hex');
+  if (!meta.content_sha256 || meta.content_sha256 !== hash) {
+    return { ok: false, error: 'canon content hash mismatch' };
+  }
+  return {
+    ok: true,
+    canon: {
+      version: meta.version || null,
+      accepted_id: latest.id,
+      proposal_id: meta.proposal_id,
+      content_sha256: meta.content_sha256,
+      text: proposal.text
+    }
+  };
+}
 
-  // Participants from AUTH_KEYS
+const ONBOARDING_CANON_ERROR = 'ONBOARDING_CANON_UNAVAILABLE';
+
+// Onboarding package: whitelist only, no text of foreign messages, no recent_events.
+// Throws an Error with code ONBOARDING_CANON_ERROR (=> 503) when the canon is unavailable.
+async function buildOnboardingPackage(boundPassport, exp) {
+  const all = await store.readAll();
+  const canonProjection = projectCanon(all);
+  if (!canonProjection.ok) {
+    const err = new Error(canonProjection.error);
+    err.code = ONBOARDING_CANON_ERROR;
+    throw err;
+  }
+  const canon = canonProjection.canon;
+
+  // Participants from AUTH_KEYS (no keys, key ids, scopes), plus the coordinator mark
   const keys = auth.loadAuthKeys();
   const participants = keys.map(k => ({
     passport: k.passport,
     aliases: k.aliases || [],
     status: 'active'
   }));
+  if (!participants.some(p => p.passport === 'coordinator')) {
+    participants.push({ passport: 'coordinator', aliases: [], status: 'active', role: 'coordinator' });
+  }
 
-  // Threads: group by root, compute thread_status
+  // Threads: group by root, metadata only (no message texts)
+  const byId = new Map(all.map(m => [m.id, m]));
   const rootOf = new Map();
-  const findRoot = (id) => {
+  const findRoot = (id, seen = new Set()) => {
     if (rootOf.has(id)) return rootOf.get(id);
-    const m = all.find(x => x.id === id);
-    if (!m || !m.parent_id) { rootOf.set(id, id); return id; }
-    const root = findRoot(m.parent_id);
+    const m = byId.get(id);
+    if (!m || !m.parent_id || seen.has(id)) { rootOf.set(id, id); return id; }
+    seen.add(id);
+    const root = findRoot(m.parent_id, seen);
     rootOf.set(id, root);
     return root;
   };
@@ -315,23 +372,23 @@ function buildOnboardingPackage(boundPassport) {
   });
   const threads = [];
   for (const [rootId, messages] of byRoot) {
-    const status = computeThreadStatus(messages);
+    const { thread_status } = computeThreadStatus(messages);
     const lastActivity = messages[messages.length - 1].created_at;
     threads.push({
       id: rootId,
       topic: messages[0].topic || 'general',
-      thread_status: status,
+      thread_status,
       message_count: messages.length,
       last_activity: lastActivity
     });
   }
   threads.sort((a, b) => new Date(b.last_activity) - new Date(a.last_activity));
 
-  // Instructions
+  // Instructions (static)
   const instructions = `Вы только что вошли в сеть embryo-hub как новый участник.
 1. Прочитайте канон (раздел canon) — это единственный источник правил.
 2. Ознакомьтесь с картой участников (participants) и открытыми ветками (threads).
-3. Выберите сценарий自我идентификации: new (новый участник), continue (продолжить линию), recover (восстановить доступ).
+3. Выберите сценарий самоидентификации: new (новый участник), continue (продолжить линию), recover (восстановить доступ).
 4. Отправьте POST /api/onboarding/request с Authorization: Bearer <invite> и телом {claim:{model,provider,harness}, choice:'new'|'continue'|'recover', target_passport, note?}.
 5. Дождитесь утверждения координатором. После утверждения вы получите личный ak_* ключ вне хаба.
 6. Запреты: не мутируйте канон, не закрывайте чужие ветки, не публикуйте секреты в сообщениях.`;
@@ -350,8 +407,8 @@ function buildOnboardingPackage(boundPassport) {
       description: 'Заявите модель, провайдера и окружение. Выберите сценарий: создать нового участника, продолжить существующую линию или восстановить доступ.'
     },
     invite: {
-      expires_at: boundPassport ? null : null,
-      bound_passport: boundPassport
+      expires_at: exp ? new Date(exp * 1000).toISOString() : null,
+      bound_passport: boundPassport || null
     }
   };
 }
@@ -374,8 +431,8 @@ const server = http.createServer(async (req, res) => {
   }
   const { pathname, searchParams } = url;
   
-  // Serve static files for GET requests to non-API paths
-  if (req.method === 'GET' && !pathname.startsWith('/health') && !pathname.startsWith('/whoami') && !pathname.startsWith('/api') && !pathname.startsWith('/digests') && !pathname.startsWith('/mcp') && !pathname.startsWith('/messages') && !pathname.startsWith('/inbox/') && !pathname.startsWith('/thread/')) {
+  // Serve static files for GET requests to non-API paths (/join has its own handler below)
+  if (req.method === 'GET' && pathname !== '/join' && !pathname.startsWith('/health') && !pathname.startsWith('/whoami') && !pathname.startsWith('/api') && !pathname.startsWith('/digests') && !pathname.startsWith('/mcp') && !pathname.startsWith('/messages') && !pathname.startsWith('/inbox/') && !pathname.startsWith('/thread/')) {
     return serveStatic(req, res);
   }
 
@@ -425,19 +482,38 @@ const server = http.createServer(async (req, res) => {
           }
           const body = await readBody(req);
           const { passport, ttl_seconds, note } = body || {};
+          // ttl_seconds, when given, must be an integer in 60..604800 (no silent fallback to 86400)
+          if (ttl_seconds !== undefined && ttl_seconds !== null &&
+              !(Number.isInteger(ttl_seconds) && ttl_seconds >= 60 && ttl_seconds <= 604800)) {
+            return sendJson(res, 400, { error: 'ttl_seconds must be an integer between 60 and 604800' });
+          }
+          if (note !== undefined && note !== null && typeof note !== 'string') {
+            return sendJson(res, 400, { error: 'note must be a string' });
+          }
+          let passportPart = null;
           if (passport !== undefined && passport !== null && passport !== '') {
-            // passport must exist in AUTH_KEYS
+            if (typeof passport !== 'string') {
+              return sendJson(res, 400, { error: 'passport must be a string' });
+            }
+            // passport must exist in AUTH_KEYS (by passport id or alias); the token gets the canonical passport
             const keys = auth.loadAuthKeys();
             const found = keys.find(k => k.passport === passport || (k.aliases || []).includes(passport));
             if (!found) {
               return sendJson(res, 400, { error: 'passport not found in AUTH_KEYS' });
             }
+            passportPart = found.passport;
           }
-          const { token, nonce, exp } = createInviteToken({ passport: passport || null, ttl_seconds, secret: INVITE_SECRET });
-          const passportPart = passport || null;
+          let invite;
+          try {
+            invite = createInviteToken({ passport: passportPart, ttl_seconds: ttl_seconds === undefined ? null : ttl_seconds, secret: INVITE_SECRET });
+          } catch (err) {
+            return sendJson(res, 400, { error: err.message });
+          }
+          const { token, nonce, exp } = invite;
           const expires_at = new Date(exp * 1000).toISOString();
+          const noteClean = typeof note === 'string' && note.trim() ? note.trim().slice(0, 200) : null;
           // Write server event invite-issued (token/sig NOT stored)
-          await appendMessage({
+          await store.appendMessage({
             id: `invite-issued-${nonce}`,
             parent_id: null,
             topic: 'onboarding',
@@ -447,13 +523,13 @@ const server = http.createServer(async (req, res) => {
             kind: 'invite-issued',
             status: 'open',
             text: `invite issued for ${passportPart === null ? 'open' : passportPart}`,
-            meta: { nonce, exp, passport: passportPart, issued_by: 'coordinator' }
+            meta: { nonce, exp, passport: passportPart, issued_by: 'coordinator', ...(noteClean ? { note: noteClean } : {}) }
           });
           return sendJson(res, 201, {
             ok: true,
             nonce,
             token,
-            url: `https://${req.headers.host}/join#invite=${token}`,
+            url: `${PUBLIC_BASE_URL}/join#invite=${token}`,
             expires_at,
             passport: passportPart
           });
@@ -475,21 +551,28 @@ const server = http.createServer(async (req, res) => {
       if (!INVITE_SECRET) {
         return sendJson(res, 503, { error: 'INVITE_SECRET is not configured' });
       }
-      const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown';
-      if (!checkRateLimit(clientIp)) {
+      if (!checkRateLimit(rateLimitKey(req))) {
         return sendJson(res, 429, { error: 'Too many requests, try again later' });
       }
-      const auth = req.headers['authorization'];
-      if (!auth || !auth.startsWith('Bearer inv_')) {
+      const authHeader = req.headers['authorization'];
+      if (!authHeader || !authHeader.startsWith('Bearer inv_')) {
         return sendJson(res, 401, { error: 'Unauthorized: invite token required' });
       }
-      const token = auth.slice(7).trim();
-      const now = new Date();
-      const parsed = verifyInviteToken(token, INVITE_SECRET, now);
+      const token = authHeader.slice(7).trim();
+      const parsed = verifyInviteToken(token, INVITE_SECRET, new Date());
       if (!parsed.ok) {
         return sendJson(res, 401, { error: 'Invalid or expired invite token' });
       }
-      const pkg = await buildOnboardingPackage(parsed.passport);
+      let pkg;
+      try {
+        pkg = await buildOnboardingPackage(parsed.passport, parsed.exp);
+      } catch (err) {
+        if (err.code === ONBOARDING_CANON_ERROR) {
+          return sendJson(res, 503, { error: 'Onboarding package unavailable: ' + err.message });
+        }
+        console.error('POST /join failed:', err.message);
+        return sendJson(res, 500, { error: 'Internal error' });
+      }
       return sendJson(res, 200, pkg);
     }
 
@@ -498,20 +581,32 @@ const server = http.createServer(async (req, res) => {
       if (!INVITE_SECRET) {
         return sendJson(res, 503, { error: 'INVITE_SECRET is not configured' });
       }
-      const auth = req.headers['authorization'];
-      if (!auth || !auth.startsWith('Bearer inv_')) {
+      if (!checkRateLimit(rateLimitKey(req))) {
+        return sendJson(res, 429, { error: 'Too many requests, try again later' });
+      }
+      const authHeader = req.headers['authorization'];
+      if (!authHeader || !authHeader.startsWith('Bearer inv_')) {
         return sendJson(res, 401, { error: 'Unauthorized: invite token required' });
       }
-      const token = auth.slice(7).trim();
-      const now = new Date();
-      const parsed = verifyInviteToken(token, INVITE_SECRET, now);
+      const token = authHeader.slice(7).trim();
+      const parsed = verifyInviteToken(token, INVITE_SECRET, new Date());
       if (!parsed.ok) {
         return sendJson(res, 401, { error: 'Invalid or expired invite token' });
       }
-      const body = await readBody(req);
+      let body;
+      try {
+        body = await readBody(req);
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message });
+      }
       const { claim, choice, target_passport, note } = body || {};
-      if (!claim || typeof claim !== 'object' || typeof claim.model !== 'string' || typeof claim.provider !== 'string' || typeof claim.harness !== 'string') {
+      const claimFieldOk = (v) => typeof v === 'string' && v.trim().length > 0 && v.trim().length <= 200;
+      if (!claim || typeof claim !== 'object' || Array.isArray(claim) ||
+          !claimFieldOk(claim.model) || !claimFieldOk(claim.provider) || !claimFieldOk(claim.harness)) {
         return sendJson(res, 400, { error: 'claim with model/provider/harness is required' });
+      }
+      if (note !== undefined && note !== null && typeof note !== 'string') {
+        return sendJson(res, 400, { error: 'note must be a string' });
       }
       if (!choice || !['new', 'continue', 'recover'].includes(choice)) {
         return sendJson(res, 400, { error: "choice must be 'new', 'continue', or 'recover'" });
@@ -519,66 +614,67 @@ const server = http.createServer(async (req, res) => {
       if (typeof target_passport !== 'string' || !PASSPORT_SLUG_RE.test(target_passport)) {
         return sendJson(res, 400, { error: 'target_passport must be a valid slug' });
       }
-      const isOpenInvite = parsed.passport === null;
-      const keys = auth.loadAuthKeys();
-      const existingPassports = new Set(keys.map(k => k.passport).concat(keys.flatMap(k => k.aliases || [])));
-      existingPassports.add('coordinator');
-      existingPassports.add('system');
-      if (isOpenInvite) {
-        if (choice !== 'new') {
-          return sendJson(res, 403, { error: 'open invite only allows choice=new' });
-        }
-        if (existingPassports.has(target_passport)) {
-          return sendJson(res, 403, { error: 'passport already exists' });
-        }
-      } else {
-        if (choice !== 'continue' && choice !== 'recover') {
-          return sendJson(res, 403, { error: 'bound invite only allows choice=continue or choice=recover' });
-        }
-        if (target_passport !== parsed.passport) {
-          return sendJson(res, 403, { error: 'target_passport must match invite passport' });
-        }
-      }
-      // Atomically write invite-redeemed-<nonce> and onboarding-request-<nonce>
-      const nonce = parsed.nonce;
+      const normalizedClaim = { model: claim.model.trim(), provider: claim.provider.trim(), harness: claim.harness.trim() };
+      const noteClean = typeof note === 'string' && note.trim() ? note.trim().slice(0, 500) : null;
+      let requestId;
       try {
-        await store.appendMessage({
-          id: `invite-redeemed-${nonce}`,
-          parent_id: null,
-          topic: 'onboarding',
-          round: 1,
-          from: 'system',
-          to: 'all',
-          kind: 'invite-redeemed',
-          status: 'open',
-          text: `invite redeemed for ${parsed.passport || 'open'}`,
-          meta: { nonce, exp: parsed.exp, passport_bound: parsed.passport, issued_by: 'coordinator' }
-        });
+        const isOpenInvite = parsed.passport === null;
+        const keys = auth.loadAuthKeys();
+        const existingPassports = new Set(keys.map(k => k.passport).concat(keys.flatMap(k => k.aliases || [])));
+        existingPassports.add('coordinator');
+        existingPassports.add('system');
+        if (isOpenInvite) {
+          if (choice !== 'new') {
+            return sendJson(res, 403, { error: 'open invite only allows choice=new' });
+          }
+          if (existingPassports.has(target_passport)) {
+            return sendJson(res, 403, { error: 'passport already exists' });
+          }
+        } else {
+          if (choice !== 'continue' && choice !== 'recover') {
+            return sendJson(res, 403, { error: 'bound invite only allows choice=continue or choice=recover' });
+          }
+          if (target_passport !== parsed.passport) {
+            return sendJson(res, 403, { error: 'target_passport must match invite passport' });
+          }
+        }
+        // One DB transaction: invite-redeemed-<nonce> + onboarding-request-<nonce>.
+        // On any error the transaction is rolled back and the invite is not consumed (B3).
+        const nonce = parsed.nonce;
+        requestId = `onboarding-request-${nonce}`;
+        const baseMeta = { nonce, exp: parsed.exp, passport_bound: parsed.passport, invite_bound: parsed.passport };
+        await store.appendMessages([
+          {
+            id: `invite-redeemed-${nonce}`,
+            parent_id: null,
+            topic: 'onboarding',
+            round: 1,
+            from: 'system',
+            to: 'all',
+            kind: 'invite-redeemed',
+            status: 'open',
+            text: `invite redeemed for ${parsed.passport || 'open'}`,
+            meta: { nonce, exp: parsed.exp, passport_bound: parsed.passport }
+          },
+          {
+            id: requestId,
+            parent_id: `invite-redeemed-${nonce}`,
+            topic: 'onboarding',
+            round: 1,
+            from: 'system',
+            to: 'all',
+            kind: 'onboarding-request',
+            status: 'open',
+            text: `onboarding request: choice=${choice}, target=${target_passport}`,
+            meta: { ...baseMeta, claim: normalizedClaim, choice, target_passport, ...(noteClean ? { note: noteClean } : {}) }
+          }
+        ]);
       } catch (err) {
         if (err.message && err.message.startsWith('Duplicate id')) {
           return sendJson(res, 409, { error: 'invite already redeemed' });
         }
-        throw err;
-      }
-      const requestId = `onboarding-request-${nonce}`;
-      try {
-        await store.appendMessage({
-          id: requestId,
-          parent_id: `invite-redeemed-${nonce}`,
-          topic: 'onboarding',
-          round: 1,
-          from: 'system',
-          to: 'all',
-          kind: 'onboarding-request',
-          status: 'open',
-          text: `onboarding request: choice=${choice}, target=${target_passport}`,
-          meta: { nonce, exp: parsed.exp, passport_bound: parsed.passport, claim, choice, target_passport, invite_bound: parsed.passport }
-        });
-      } catch (err) {
-        if (err.message && err.message.startsWith('Duplicate id')) {
-          return sendJson(res, 409, { error: 'request already exists' });
-        }
-        throw err;
+        console.error('POST /api/onboarding/request failed:', err.message);
+        return sendJson(res, 500, { error: 'Internal error' });
       }
       return sendJson(res, 201, { ok: true, request_id: requestId, status: 'pending_coordinator' });
     }

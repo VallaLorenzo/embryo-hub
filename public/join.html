@@ -32,9 +32,9 @@
       const errorDiv = document.getElementById('error');
       const joinBtn = document.getElementById('joinBtn');
 
-      // Читаем ?invite= из фрагмента URL (никогда не уходит на сервер)
+      // Читаем invite= из фрагмента URL (#invite=..., ?invite=...) — фрагмент никогда не уходит на сервер
       const fragment = window.location.hash || '';
-      const m = fragment.match(/[?&]invite=([^&]+)/);
+      const m = fragment.match(/(?:^|[#?&])invite=([^&#]+)/);
       const token = m ? decodeURIComponent(m[1]) : null;
 
       if (!token) {
@@ -64,14 +64,28 @@
             return;
           }
           const pkg = await res.json();
-          // Показываем результат
-          tokenDisplay.innerHTML = '<strong>Пакет получен:</strong><br>' +
-            '<code>version:</strong> ' + (pkg.canon && pkg.canon.version) + '<br>' +
-            '<code>participants:</strong> ' + (pkg.participants && pkg.participants.length) + ' человек<br>' +
-            '<code>threads:</strong> ' + (pkg.threads && pkg.threads.length) + ' веток<br>' +
-            '<code>invite.expires_at:</strong> ' + (pkg.invite && pkg.invite.expires_at) + '<br>' +
-            '<code>invite.bound_passport:</strong> ' + (pkg.invite && pkg.invite.bound_passport) +
-            '<p><small>Сохраните этот пакет. Для оформления заявки используйте POST /api/onboarding/request с тем же токеном.</small></p>';
+          // Показываем результат (только textContent, без innerHTML)
+          tokenDisplay.textContent = '';
+          const title = document.createElement('strong');
+          title.textContent = 'Пакет получен:';
+          tokenDisplay.appendChild(title);
+          const lines = [
+            'version: ' + (pkg.canon && pkg.canon.version),
+            'participants: ' + (pkg.participants ? pkg.participants.length : 0) + ' человек',
+            'threads: ' + (pkg.threads ? pkg.threads.length : 0) + ' веток',
+            'invite.expires_at: ' + (pkg.invite && pkg.invite.expires_at),
+            'invite.bound_passport: ' + (pkg.invite && pkg.invite.bound_passport)
+          ];
+          for (const line of lines) {
+            tokenDisplay.appendChild(document.createElement('br'));
+            const code = document.createElement('code');
+            code.textContent = line;
+            tokenDisplay.appendChild(code);
+          }
+          tokenDisplay.appendChild(document.createElement('br'));
+          const hint = document.createElement('small');
+          hint.textContent = 'Сохраните этот пакет. Для оформления заявки используйте POST /api/onboarding/request с тем же токеном.';
+          tokenDisplay.appendChild(hint);
           joinBtn.disabled = true;
           joinBtn.textContent = 'Пакет получен';
         } catch (err) {

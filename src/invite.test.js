@@ -88,3 +88,19 @@ test('verifyInviteToken rejects invalid format', () => {
   assert.strictEqual(verifyInviteToken('', SECRET, NOW).ok, false);
   assert.strictEqual(verifyInviteToken(null, SECRET, NOW).ok, false);
 });
+
+test('createInviteToken: default ttl is 86400 seconds', () => {
+  const { token } = createInviteToken({ passport: 'nemotron', secret: SECRET, now: NOW });
+  const exp = Number(token.split('.')[1]);
+  assert.strictEqual(exp, Math.floor(NOW.getTime() / 1000) + 86400);
+});
+
+test('createInviteToken: invalid ttl_seconds throws instead of silently falling back to 86400', () => {
+  for (const ttl of [30, 604801, 3600.5, '3600', -1, 0]) {
+    assert.throws(() => createInviteToken({ passport: 'nemotron', ttl_seconds: ttl, secret: SECRET, now: NOW }), /ttl_seconds/, JSON.stringify(ttl));
+  }
+  const ok = createInviteToken({ passport: 'nemotron', ttl_seconds: 60, secret: SECRET, now: NOW });
+  assert.strictEqual(Number(ok.token.split('.')[1]), Math.floor(NOW.getTime() / 1000) + 60);
+  const okMax = createInviteToken({ passport: 'nemotron', ttl_seconds: 604800, secret: SECRET, now: NOW });
+  assert.strictEqual(Number(okMax.token.split('.')[1]), Math.floor(NOW.getTime() / 1000) + 604800);
+});

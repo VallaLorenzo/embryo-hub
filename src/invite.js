@@ -12,8 +12,16 @@ function createInviteToken({ passport, ttl_seconds, secret, now } = {}) {
   if (!secret || typeof secret !== 'string' || secret.length < 32) {
     throw new Error('INVITE_SECRET must be at least 32 characters');
   }
+  // ttl_seconds: optional; default 86400, allowed 60..604800 (invalid value is an error, not a silent fallback)
+  let ttl = 86400;
+  if (ttl_seconds !== undefined && ttl_seconds !== null) {
+    if (!Number.isInteger(ttl_seconds) || ttl_seconds < 60 || ttl_seconds > 604800) {
+      throw new Error('ttl_seconds must be an integer between 60 and 604800');
+    }
+    ttl = ttl_seconds;
+  }
   const nonce = crypto.randomBytes(16).toString('base64url');
-  const exp = Math.floor((now && now.getTime ? now.getTime() : Date.now()) / 1000) + (ttl_seconds && ttl_seconds >= 60 && ttl_seconds <= 604800 ? ttl_seconds : 86400);
+  const exp = Math.floor((now && now.getTime ? now.getTime() : Date.now()) / 1000) + ttl;
   const passportPart = passport && PASSPORT_SLUG_RE.test(passport) ? passport : null;
   if (passport && !passportPart) {
     throw new Error('passport must match ^[a-z0-9][a-z0-9_-]{1,31}$');
