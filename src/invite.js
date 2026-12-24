@@ -14,10 +14,13 @@ function createInviteToken({ passport, ttl_seconds, secret, now } = {}) {
   }
   const nonce = crypto.randomBytes(16).toString('base64url');
   const exp = Math.floor((now && now.getTime ? now.getTime() : Date.now()) / 1000) + (ttl_seconds && ttl_seconds >= 60 && ttl_seconds <= 604800 ? ttl_seconds : 86400);
-  const passportPart = passport && PASSPORT_SLUG_RE.test(passport) ? passport : '-';
-  const signingInput = `${nonce}.${exp}.${passportPart}`;
+  const passportPart = passport && PASSPORT_SLUG_RE.test(passport) ? passport : null;
+  if (passport && !passportPart) {
+    throw new Error('passport must match ^[a-z0-9][a-z0-9_-]{1,31}$');
+  }
+  const signingInput = `${nonce}.${exp}.${passportPart || '-'}`;
   const sig = crypto.createHmac('sha256', secret).update(signingInput).digest('base64url');
-  return `inv_${nonce}.${exp}.${passportPart}.${sig}`;
+  return { token: `inv_${nonce}.${exp}.${passportPart || '-'}.${sig}`, nonce, exp };
 }
 
 function verifyInviteToken(token, secret, now) {
@@ -52,7 +55,12 @@ function verifyInviteToken(token, secret, now) {
   }
   const signingInput = `${nonce}.${exp}.${passportPart}`;
   const expectedSig = crypto.createHmac('sha256', secret).update(signingInput).digest('base64url');
-  if (!crypto.timingSafeEqual(Buffer.from(sig, 'base64url'), Buffer.from(expectedSig, 'base64url'))) {
+  const sigBuf = Buffer.from(sig, 'base64url');
+  const expectedBuf = Buffer.from(expectedSig, 'base64url');
+  if (sigBuf.length !== expectedBuf.length) {
+    return { ok: false, error: 'invalid token' };
+  }
+  if (!crypto.timingSafeEqual(sigBuf, expectedBuf)) {
     return { ok: false, error: 'invalid token' };
   }
   return { ok: true, nonce, exp, passport };

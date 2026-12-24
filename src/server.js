@@ -18,6 +18,28 @@ const API_KEY = process.env.HUB_API_KEY || '';
 const COORDINATOR_API_KEY = process.env.COORDINATOR_API_KEY || '';
 const INVITE_SECRET = process.env.INVITE_SECRET || '';
 
+// Rate limit (best effort, in-memory): max 5 requests per 60 seconds per IP
+const rateLimitMap = new Map();
+const RATE_LIMIT_MAX = 5;
+const RATE_LIMIT_WINDOW = 60000;
+
+function checkRateLimit(ip) {
+  const now = Date.now();
+  const entry = rateLimitMap.get(ip) || { count: 0, resetAt: now + RATE_LIMIT_WINDOW };
+  if (now > entry.resetAt) {
+    entry.count = 1;
+    entry.resetAt = now + RATE_LIMIT_WINDOW;
+    rateLimitMap.set(ip, entry);
+    return true;
+  }
+  if (entry.count >= RATE_LIMIT_MAX) {
+    return false;
+  }
+  entry.count++;
+  rateLimitMap.set(ip, entry);
+  return true;
+}
+
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -180,15 +202,39 @@ function checkCoordinatorKey(req, searchParams) {
   }
 
   // Authorization: Bearer <key>
-  const auth = req.headers['authorization'];
-  if (auth && auth.startsWith('Bearer ')) {
-    const providedKey = auth.slice(7).trim();
-    if (providedKey === COORDINATOR_API_KEY) return { ok: true };
+  const authHeader = req.headers['authorization'];
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const providedKey = authHeader.slice(7).trim();
+    if (providedKey === COORDINATOR_API_KEY) {
+      return {
+        ok: true,
+        principal: {
+          id: 'coordinator-key',
+          passport: 'coordinator',
+          aliases: [],
+          scopes: ['read', 'write', 'admin:coordinator', 'write:digest'],
+          keyId: 'coordinator-key',
+          authenticated_as: 'coordinator'
+        }
+      };
+    }
   }
 
   // ?api_key= query parameter
   const queryKey = searchParams.get('api_key');
-  if (queryKey && queryKey === COORDINATOR_API_KEY) return { ok: true };
+  if (queryKey && queryKey === COORDINATOR_API_KEY) {
+    return {
+      ok: true,
+      principal: {
+        id: 'coordinator-key',
+        passport: 'coordinator',
+        aliases: [],
+        scopes: ['read', 'write', 'admin:coordinator', 'write:digest'],
+        keyId: 'coordinator-key',
+        authenticated_as: 'coordinator'
+      }
+    };
+  }
 
   return { ok: false, status: 401, error: 'Unauthorized: valid coordinator API key required' };
 }
@@ -198,6 +244,7 @@ function isCoordinatorRoute(pathname) {
     pathname === '/api/coordinator/bootstrap' ||
     pathname === '/api/organs/coordinator/bundle' ||
     pathname === '/api/coordinator/digest' ||
+    pathname === '/api/invites' ||
     pathname.startsWith('/api/coordinator/')
   );
 }
@@ -341,9 +388,9 @@ const server = http.createServer(async (req, res) => {
     // Coordinator endpoints: separate key (COORDINATOR_API_KEY), fail-closed,
     // never fall back to HUB_API_KEY. Existing routes are untouched.
     if (isCoordinatorRoute(pathname)) {
-      const auth = checkCoordinatorKey(req, searchParams);
-      if (!auth.ok) {
-        return sendJson(res, auth.status, { error: auth.error });
+      const coordAuth = checkCoordinatorKey(req, searchParams);
+      if (!coordAuth.ok) {
+        return sendJson(res, coordAuth.status, { error: coordAuth.error });
       }
 
       try {
@@ -364,66 +411,58 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 201, { ok: true, digest: saved });
         }
 
+        // POST /api/invites — coordinator only, requires INVITE_SECRET
+        if (req.method === 'POST' && pathname === '/api/invites') {
+          if (!INVITE_SECRET) {
+            return sendJson(res, 503, { error: 'INVITE_SECRET is not configured' });
+          }
+          const principal = coordAuth.principal;
+          const isCoordinator =
+            principal.scopes.includes('admin:coordinator') ||
+            principal.passport === 'coordinator';
+          if (!isCoordinator) {
+            return sendJson(res, 403, { error: 'Forbidden: coordinator key required' });
+          }
+          const body = await readBody(req);
+          const { passport, ttl_seconds, note } = body || {};
+          if (passport !== undefined && passport !== null && passport !== '') {
+            // passport must exist in AUTH_KEYS
+            const keys = auth.loadAuthKeys();
+            const found = keys.find(k => k.passport === passport || (k.aliases || []).includes(passport));
+            if (!found) {
+              return sendJson(res, 400, { error: 'passport not found in AUTH_KEYS' });
+            }
+          }
+          const { token, nonce, exp } = createInviteToken({ passport: passport || null, ttl_seconds, secret: INVITE_SECRET });
+          const passportPart = passport || null;
+          const expires_at = new Date(exp * 1000).toISOString();
+          // Write server event invite-issued (token/sig NOT stored)
+          await appendMessage({
+            id: `invite-issued-${nonce}`,
+            parent_id: null,
+            topic: 'onboarding',
+            round: 1,
+            from: 'system',
+            to: 'all',
+            kind: 'invite-issued',
+            status: 'open',
+            text: `invite issued for ${passportPart === null ? 'open' : passportPart}`,
+            meta: { nonce, exp, passport: passportPart, issued_by: 'coordinator' }
+          });
+          return sendJson(res, 201, {
+            ok: true,
+            nonce,
+            token,
+            url: `https://${req.headers.host}/join#invite=${token}`,
+            expires_at,
+            passport: passportPart
+          });
+        }
+
         return sendJson(res, 404, { error: 'Not found' });
       } catch (err) {
         return sendJson(res, 500, { error: err.message });
       }
-    }
-
-    // 6. POST /api/invites — coordinator only, requires INVITE_SECRET
-    if (req.method === 'POST' && pathname === '/api/invites') {
-      if (!INVITE_SECRET) {
-        return sendJson(res, 503, { error: 'INVITE_SECRET is not configured' });
-      }
-      const authResult = checkApiKey(req);
-      if (!authResult.ok) {
-        return sendJson(res, authResult.status, { error: authResult.error });
-      }
-      const principal = authResult.principal;
-      const isCoordinator =
-        principal.scopes.includes('admin:coordinator') ||
-        principal.passport === 'coordinator';
-      if (!isCoordinator) {
-        return sendJson(res, 403, { error: 'Forbidden: coordinator key required' });
-      }
-      const body = await readBody(req);
-      const { passport, ttl_seconds, note } = body || {};
-      if (passport !== undefined && passport !== null && passport !== '') {
-        // passport must exist in AUTH_KEYS
-        const keys = auth.loadAuthKeys();
-        const found = keys.find(k => k.passport === passport || (k.aliases || []).includes(passport));
-        if (!found) {
-          return sendJson(res, 400, { error: 'passport not found in AUTH_KEYS' });
-        }
-      }
-      const nonce = crypto.randomBytes(16).toString('base64url');
-      const token = createInviteToken({ passport: passport || null, ttl_seconds, secret: INVITE_SECRET });
-      // token is inv_<nonce>.<exp>.<passport|->.<sig>; extract parts
-      const parts = token.split('.');
-      const exp = Number.parseInt(parts[1], 10);
-      const passportPart = parts[2];
-      const expires_at = new Date(exp * 1000).toISOString();
-      // Write server event invite-issued (token/sig NOT stored)
-      await appendMessage({
-        id: `invite-issued-${nonce}`,
-        parent_id: null,
-        topic: 'onboarding',
-        round: 1,
-        from: 'system',
-        to: 'all',
-        kind: 'invite-issued',
-        status: 'open',
-        text: `invite issued for ${passportPart === '-' ? 'open' : passportPart}`,
-        meta: { nonce, exp, passport: passportPart === '-' ? null : passportPart, issued_by: 'coordinator' }
-      });
-      return sendJson(res, 201, {
-        ok: true,
-        nonce,
-        token,
-        url: `https://${req.headers.host}/join#invite=${token}`,
-        expires_at,
-        passport: passportPart === '-' ? null : passportPart
-      });
     }
 
     // 6. GET /join — public page for invite holders (no API key needed)
@@ -435,6 +474,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/join') {
       if (!INVITE_SECRET) {
         return sendJson(res, 503, { error: 'INVITE_SECRET is not configured' });
+      }
+      const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown';
+      if (!checkRateLimit(clientIp)) {
+        return sendJson(res, 429, { error: 'Too many requests, try again later' });
       }
       const auth = req.headers['authorization'];
       if (!auth || !auth.startsWith('Bearer inv_')) {
