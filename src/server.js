@@ -771,7 +771,10 @@ const server = http.createServer(async (req, res) => {
       } catch {
         return sendJson(res, 400, { error: 'Invalid thread ID in URL' });
       }
-      const thread = await store.getThread(id);
+      // ?tree=1 adds `subtree` (all descendants at any depth); without it the response is unchanged
+      const thread = searchParams.get('tree') === '1'
+        ? await store.getThread(id, { includeSubtree: true })
+        : await store.getThread(id);
       if (!thread) return sendJson(res, 404, { error: 'Message not found' });
       return sendJson(res, 200, thread);
     }

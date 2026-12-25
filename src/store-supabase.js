@@ -208,7 +208,7 @@ async function appendMessages(payloads) {
   }
 }
 
-async function getThread(targetId) {
+async function getThread(targetId, options = {}) {
   await ensureSchema();
   const allResult = await pool.query('SELECT * FROM messages');
   const all = allResult.rows.map(mapRow);
@@ -226,21 +226,48 @@ async function getThread(targetId) {
     curr = curr.parent_id ? byId.get(curr.parent_id) : null;
   }
 
-  // Собираем всё поддерево корня для расчёта статуса ветки
+  // Собираем всё поддерево корня для расчёта статуса ветки (visited — защита от циклов)
   const root = chain[0];
-  const subtreeIds = new Set();
-  const collectSubtree = (id) => {
-    subtreeIds.add(id);
-    all.filter(m => m.parent_id === id).forEach(child => collectSubtree(child.id));
-  };
-  collectSubtree(root.id);
+  const subtreeIds = new Set([root.id]);
+  const queue = [root.id];
+  while (queue.length > 0) {
+    const id = queue.shift();
+    for (const m of all) {
+      if (m.parent_id === id && !subtreeIds.has(m.id)) {
+        subtreeIds.add(m.id);
+        queue.push(m.id);
+      }
+    }
+  }
   const subtreeMessages = all.filter(m => subtreeIds.has(m.id))
     .sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
   const { thread_status, closed_at, after_closure_ids } = computeThreadStatus(subtreeMessages);
 
   // Добавляем прямых потомков целевого узла
   const children = all.filter(m => m.parent_id === targetId);
-  return { root_to_node: chain, replies: children, thread_status, closed_at, after_closure_ids };
+  const result = { root_to_node: chain, replies: children, thread_status, closed_at, after_closure_ids };
+
+  // options.includeSubtree (GET /thread/:id?tree=1): плоский список ВСЕХ потомков
+  // целевого узла любой глубины (с parent_id), по created_at ASC. visited защищает от циклов.
+  if (options && options.includeSubtree) {
+    const descendants = [];
+    const visited = new Set([targetId]);
+    const bfs = [targetId];
+    while (bfs.length > 0) {
+      const id = bfs.shift();
+      for (const m of all) {
+        if (m.parent_id === id && !visited.has(m.id)) {
+          visited.add(m.id);
+          descendants.push(m);
+          bfs.push(m.id);
+        }
+      }
+    }
+    descendants.sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+    result.subtree = descendants;
+  }
+
+  return result;
 }
 
 async function filterMessages(filters) {

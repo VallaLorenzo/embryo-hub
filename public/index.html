@@ -132,6 +132,16 @@
     .node-time { color: #999; font-size: 0.75rem; margin-left: auto; }
     .node-text { line-height: 1.6; white-space: pre-wrap; }
     .node-children { margin-left: 1.5rem; border-left: 2px dashed #eee; padding-left: 1rem; }
+    .node-card.selected-node { border: 2px solid #1565c0; box-shadow: 0 0 0 2px rgba(21, 101, 192, 0.15); }
+    .node-toggle { border: 1px solid #ddd; background: #f5f5f5; border-radius: 4px; cursor: pointer; font-size: 0.8rem; padding: 0.05rem 0.4rem; line-height: 1.2; }
+    .node-desc-count { background: #e3f2fd; color: #1565c0; border-radius: 10px; padding: 0.05rem 0.45rem; font-size: 0.7rem; }
+    .node-more { margin-top: 0.35rem; border: 1px solid #ddd; background: #fafafa; border-radius: 4px; cursor: pointer; font-size: 0.75rem; padding: 0.15rem 0.5rem; }
+    .node-meta { margin-top: 0.5rem; font-size: 0.75rem; color: #666; }
+    .node-meta summary { cursor: pointer; color: #666; }
+    .tree-toolbar { display: flex; gap: 0.5rem; margin: 0.5rem 0 1rem; }
+    .tree-btn { padding: 0.25rem 0.6rem; border: 1px solid #ddd; border-radius: 4px; background: white; cursor: pointer; font-size: 0.8rem; }
+    .tree-btn:hover { background: #eef; border-color: #3498db; }
+    .thread-count { color: #1565c0; }
     .empty-state { text-align: center; color: #999; padding: 3rem; }
     .legend { display: flex; gap: 1rem; flex-wrap: wrap; margin-bottom: 1rem; font-size: 0.8rem; }
     .legend-item { display: flex; align-items: center; gap: 0.3rem; }
@@ -217,6 +227,7 @@
     </section>
   </main>
 
+  <script src="/tree.js"></script>
   <script>
     const API_BASE = '';
     let allMessages = [];
@@ -490,44 +501,40 @@
       });
     }
 
+    // Корень ветки для сообщения (устойчиво к циклам и сиротам)
+    function rootIdOf(msg, byId) {
+      let cur = msg;
+      const seen = new Set();
+      while (cur && cur.parent_id && !seen.has(cur.id)) {
+        seen.add(cur.id);
+        const parent = byId.get(cur.parent_id);
+        if (!parent) break; // сирота: текущий узел считаем корнем своей ветки
+        cur = parent;
+      }
+      return cur ? cur.id : null;
+    }
+
     function renderMessageList() {
       const list = document.getElementById('messageList');
-      // Группируем по корням (только корневые сообщения = ветки)
-      const roots = allMessages.filter(m => !m.parent_id);
-      // Вычисляем статус каждой ветки по всем её сообщениям
-      const statusByRoot = new Map();
+      const byId = new Map(allMessages.map(m => [m.id, m]));
+      // Группируем все сообщения по корням веток (для статуса и счётчика в сайдбаре)
+      const branchByRoot = new Map();
       allMessages.forEach(m => {
-        if (!m.parent_id) {
-          statusByRoot.set(m.id, 'open');
-        } else {
-          // Находим корень
-          let rootId = m.parent_id;
-          let visited = new Set();
-          while (rootId && !visited.has(rootId)) {
-            visited.add(rootId);
-            const parent = allMessages.find(mm => mm.id === rootId);
-            if (!parent || !parent.parent_id) break;
-            rootId = parent.parent_id;
-          }
-          if (rootId && statusByRoot.has(rootId)) {
-            const branchMsgs = allMessages.filter(mm => {
-              let cur = mm;
-              while (cur && cur.parent_id) {
-                cur = allMessages.find(mm2 => mm2.id === cur.parent_id);
-              }
-              return cur && cur.id === rootId;
-            });
-            statusByRoot.set(rootId, computeThreadStatus(branchMsgs));
-          }
-        }
+        const rootId = rootIdOf(m, byId);
+        if (!rootId) return;
+        if (!branchByRoot.has(rootId)) branchByRoot.set(rootId, []);
+        branchByRoot.get(rootId).push(m);
       });
+      // В сайдбаре — только корневые сообщения (сами ветки)
+      const roots = allMessages.filter(m => !m.parent_id);
+
+      const topic = document.getElementById('topicFilter').value;
+      const kind = document.getElementById('kindFilter').value;
+      const status = document.getElementById('statusFilter').value;
+      const from = document.getElementById('fromFilter').value;
 
       const filtered = [...roots]
         .filter(m => {
-          const topic = document.getElementById('topicFilter').value;
-          const kind = document.getElementById('kindFilter').value;
-          const status = document.getElementById('statusFilter').value;
-          const from = document.getElementById('fromFilter').value;
           if (topic && m.topic !== topic) return false;
           if (kind && m.kind !== kind) return false;
           if (status && m.status !== status) return false;
@@ -550,7 +557,9 @@
       const statusClass = s => 'status-' + String(s).replace(/\./g, '-');
 
       list.innerHTML = filtered.map(m => {
-        const tStatus = statusByRoot.get(m.id) || 'open';
+        const branch = branchByRoot.get(m.id) || [m];
+        const tStatus = computeThreadStatus(branch);
+        const total = branch.length;
         return `
           <li data-id="${escapeHtml(m.id)}" class="${selectedId === m.id ? 'selected' : ''} thread-item">
             <div class="msg-meta">
@@ -559,6 +568,7 @@
               ${m.topic ? ` · ${escapeHtml(m.topic)}` : ''}
               · Round ${escapeHtml(m.round)}
               · ${escapeHtml(m.from)} → ${escapeHtml(m.to)}
+              · <span class="thread-count" title="Сообщений в ветке">${total} сообщ.</span>
             </div>
             <div class="msg-text thread-preview">${escapeHtml(m.text)}</div>
           </li>
@@ -578,12 +588,30 @@
       renderTree(id);
     }
 
+    const TEXT_PREVIEW_LIMIT = 400;
+    let collapsedNodeIds = new Set();   // узлы, чьё поддерево свёрнуто
+    let expandedTextIds = new Set();    // узлы с раскрытым полным текстом
+    let currentTree = null;             // { chain, treeRoot, threadStatus, closedAt, afterClosureIds }
+
+    // DOM-элемент: весь пользовательский текст кладём только через textContent
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined) node.textContent = String(text);
+      return node;
+    }
+
+    function safeKindClass(kind) {
+      return String(kind || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    }
+
     async function renderTree(rootId) {
       const container = document.getElementById('treeContainer');
-      container.innerHTML = '<div class="empty-state">Загрузка...</div>';
+      container.textContent = '';
+      container.appendChild(el('div', 'empty-state', 'Загрузка...'));
 
       try {
-        const res = await fetch(`${API_BASE}/thread/${encodeURIComponent(rootId)}`, { headers: getAuthHeaders() });
+        const res = await fetch(`${API_BASE}/thread/${encodeURIComponent(rootId)}?tree=1`, { headers: getAuthHeaders() });
         if (res.status === 401) {
           apiKey = '';
           saveApiKeyToHash('');
@@ -592,97 +620,200 @@
         }
         const data = await res.json();
 
-        if (data.error) {
-          container.innerHTML = `<div class="empty-state" style="color:red">${data.error}</div>`;
+        if (!res.ok || data.error) {
+          container.textContent = '';
+          const errEl = el('div', 'empty-state', data.error || ('Ошибка загрузки ветки: ' + res.status));
+          errEl.style.color = '#d32f2f';
+          container.appendChild(errEl);
           return;
         }
 
         const chain = data.root_to_node || [];
-        const replies = data.replies || [];
-        const threadStatus = data.thread_status || 'open';
-        const closedAt = data.closed_at || null;
-        const afterClosureIds = data.after_closure_ids || [];
+        const selected = chain[chain.length - 1] || null;
+        const treeApi = window.EmbryoTree;
+        let treeRoot = null;
+        if (selected && treeApi && typeof treeApi.buildTree === 'function') {
+          if (Array.isArray(data.subtree)) {
+            // полное поддерево выбранного узла (любая глубина)
+            treeRoot = treeApi.buildTree(selected, data.subtree);
+          } else {
+            // запасной путь: сервер без ?tree=1 — показываем только прямых потомков
+            const fallback = (data.replies || []).map(r => Object.assign({}, r, { parent_id: selected.id }));
+            treeRoot = treeApi.buildTree(selected, fallback);
+          }
+        }
 
-        container.innerHTML = renderNodeChain(chain, replies, threadStatus, closedAt, afterClosureIds);
+        collapsedNodeIds = new Set();
+        expandedTextIds = new Set();
+        currentTree = {
+          chain,
+          treeRoot,
+          threadStatus: data.thread_status || 'open',
+          closedAt: data.closed_at || null,
+          afterClosureIds: data.after_closure_ids || []
+        };
+        drawTree();
       } catch (err) {
         console.error('Ошибка загрузки ветки:', err);
-        container.innerHTML = '<div class="empty-state" style="color:red">Ошибка загрузки ветки</div>';
+        container.textContent = '';
+        const errEl = el('div', 'empty-state', 'Ошибка загрузки ветки');
+        errEl.style.color = '#d32f2f';
+        container.appendChild(errEl);
       }
     }
 
-    function renderNodeChain(chain, replies, threadStatus, closedAt, afterClosureIds) {
-      if (chain.length === 0) return '<div class="empty-state">Пустая ветка</div>';
+    function drawTree() {
+      const container = document.getElementById('treeContainer');
+      container.textContent = '';
+      if (!currentTree || !currentTree.treeRoot) {
+        container.appendChild(el('div', 'empty-state', 'Пустая ветка'));
+        return;
+      }
 
-      const statusLabel = {
+      // Легенда типов сообщений
+      const legend = el('div', 'legend');
+      Object.entries(kindLabels).forEach(([k, label]) => {
+        const item = el('span', 'legend-item');
+        const color = el('span', 'legend-color');
+        color.style.background = kindColors[k] || '#999';
+        item.appendChild(color);
+        item.appendChild(document.createTextNode(label));
+        legend.appendChild(item);
+      });
+      container.appendChild(legend);
+
+      // Статус ветки вверху
+      const statusLabels = {
         open: 'Открыта',
         'closure-pending': 'Предложение закрыть',
         closed: 'Закрыта',
         'closed-disputed': 'Закрыта (спор)'
-      }[threadStatus] || threadStatus;
-      const statusClass = 'status-' + String(threadStatus).replace(/\./g, '-');
+      };
+      const threadStatus = currentTree.threadStatus || 'open';
+      const badgeText = 'Ветка: ' + (statusLabels[threadStatus] || threadStatus) +
+        (currentTree.closedAt ? ' · закрыта ' + formatTime(currentTree.closedAt) : '');
+      container.appendChild(el('div', 'thread-status-badge status-' + String(threadStatus).replace(/\./g, '-'), badgeText));
 
-      let html = '<div class="legend">';
-      Object.entries(kindLabels).forEach(([k, label]) => {
-        html += `<span class="legend-item"><span class="legend-color" style="background:${kindColors[k]}"></span>${label}</span>`;
-      });
-      html += '</div>';
+      // Кнопки «свернуть всё» / «развернуть всё»
+      const toolbar = el('div', 'tree-toolbar');
+      const collapseBtn = el('button', 'tree-btn', '⊟ Свернуть всё');
+      collapseBtn.addEventListener('click', () => setAllCollapsed(true));
+      const expandBtn = el('button', 'tree-btn', '⊞ Развернуть всё');
+      expandBtn.addEventListener('click', () => setAllCollapsed(false));
+      toolbar.appendChild(collapseBtn);
+      toolbar.appendChild(expandBtn);
+      container.appendChild(toolbar);
 
-      // Статус ветки вверху
-      html += `<div class="thread-status-badge ${statusClass}">Ветка: ${escapeHtml(statusLabel)}`;
-      if (closedAt) html += ` · закрыта ${formatTime(closedAt)}`;
-      html += `</div>`;
-
+      // Цепочка: выбранный узел (с полным поддеревом), затем его предки до корня.
+      const chain = currentTree.chain || [];
+      if (chain.length === 0) {
+        container.appendChild(el('div', 'empty-state', 'Пустая ветка'));
+        return;
+      }
       chain.slice().reverse().forEach((msg, idx) => {
         const originalIdx = chain.length - 1 - idx;
-        const isLast = originalIdx === chain.length - 1; // выбранный узел (последний в цепочке)
-        const isRoot = originalIdx === 0; // корень
-        const sortedReplies = [...replies].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-        html += renderNode(msg, isLast ? sortedReplies : [], isRoot, afterClosureIds);
+        const isSelected = originalIdx === chain.length - 1;
+        const isRoot = originalIdx === 0;
+        const node = isSelected ? currentTree.treeRoot : { msg, children: [] };
+        container.appendChild(renderTreeNode(node, isRoot, currentTree.afterClosureIds));
       });
-
-      return html;
     }
 
-    function renderNode(msg, children, isRoot, afterClosureIds) {
-      const isAfterClosure = afterClosureIds && afterClosureIds.includes(msg.id);
-      const afterBadge = isAfterClosure ? '<span class="after-closure-badge">ПОСЛЕ ЗАКРЫТИЯ</span>' : '';
+    function setAllCollapsed(collapsed) {
+      collapsedNodeIds = new Set();
+      if (collapsed && currentTree && currentTree.treeRoot) {
+        const walk = (node) => {
+          if (node.children && node.children.length > 0) {
+            collapsedNodeIds.add(node.msg.id);
+            node.children.forEach(walk);
+          }
+        };
+        walk(currentTree.treeRoot);
+      }
+      drawTree();
+    }
 
-      let html = `<div class="tree-node">`;
-      html += `<div class="node-card ${isRoot ? 'root' : 'reply'}">`;
-      html += `<div class="node-header">`;
-      html += `<span class="node-id">${escapeHtml(msg.id)}</span>`;
-      html += `<span class="node-round">Round ${escapeHtml(msg.round)}</span>`;
-      html += `<span class="msg-kind kind-${escapeHtml(msg.kind)}">${escapeHtml(kindLabels[msg.kind] || msg.kind)}</span>${afterBadge}`;
-      html += `<span class="node-from">${escapeHtml(msg.from)}</span>`;
-      html += `<span class="node-to">→ ${escapeHtml(msg.to)}</span>`;
-      html += `<span class="node-time">${formatTime(msg.created_at)}</span>`;
-      html += `</div>`;
-      html += `<div class="node-text">${escapeHtml(msg.text)}</div>`;
+    // Узел дерева: node = { msg, children: [] }. Весь текст — только через textContent.
+    function renderTreeNode(node, isRoot, afterClosureIds) {
+      const msg = node.msg || {};
+      const wrap = el('div', 'tree-node');
+      const card = el('div', 'node-card ' + (isRoot ? 'root' : 'reply'));
+      if (msg.id === selectedId) card.classList.add('selected-node');
 
-      // Метаданные, если есть
-      if (msg.meta && typeof msg.meta === 'object') {
-        const metaEntries = Object.entries(msg.meta);
-        if (metaEntries.length > 0) {
-          html += `<div class="node-meta">`;
-          metaEntries.forEach(([k, v]) => {
-            html += `<div class="meta-field"><strong>${escapeHtml(k)}:</strong> ${escapeHtml(String(v))}</div>`;
+      const header = el('div', 'node-header');
+      const hasChildren = Array.isArray(node.children) && node.children.length > 0;
+      const collapsed = collapsedNodeIds.has(msg.id);
+
+      if (hasChildren) {
+        // Сворачивание/разворачивание поддерева
+        const toggle = el('button', 'node-toggle', collapsed ? '▸' : '▾');
+        toggle.title = collapsed ? 'Развернуть поддерево' : 'Свернуть поддерево';
+        toggle.addEventListener('click', () => {
+          if (collapsedNodeIds.has(msg.id)) collapsedNodeIds.delete(msg.id);
+          else collapsedNodeIds.add(msg.id);
+          drawTree();
+        });
+        header.appendChild(toggle);
+        // Счётчик потомков в заголовке
+        const total = (window.EmbryoTree && window.EmbryoTree.countDescendants) ? window.EmbryoTree.countDescendants(node) : 0;
+        const counter = el('span', 'node-desc-count', total);
+        counter.title = 'Потомков в поддереве: ' + total;
+        header.appendChild(counter);
+      }
+
+      header.appendChild(el('span', 'node-id', msg.id));
+      header.appendChild(el('span', 'node-round', 'Round ' + msg.round));
+      header.appendChild(el('span', 'msg-kind kind-' + safeKindClass(msg.kind), kindLabels[msg.kind] || msg.kind));
+      if (afterClosureIds && afterClosureIds.includes(msg.id)) {
+        header.appendChild(el('span', 'after-closure-badge', 'ПОСЛЕ ЗАКРЫТИЯ'));
+      }
+      header.appendChild(el('span', 'node-from', msg.from));
+      header.appendChild(el('span', 'node-to', '→ ' + msg.to));
+      header.appendChild(el('span', 'node-time', formatTime(msg.created_at)));
+      card.appendChild(header);
+
+      // Текст: длинный обрезан (~400 символов) с кнопкой «Показать полностью»
+      const fullText = (msg.text === null || msg.text === undefined) ? '' : String(msg.text);
+      const expanded = expandedTextIds.has(msg.id);
+      const isLong = fullText.length > TEXT_PREVIEW_LIMIT;
+      const shown = (!isLong || expanded) ? fullText : fullText.slice(0, TEXT_PREVIEW_LIMIT) + '…';
+      card.appendChild(el('div', 'node-text', shown));
+      if (isLong) {
+        const moreBtn = el('button', 'node-more', expanded ? 'Свернуть текст' : 'Показать полностью');
+        moreBtn.addEventListener('click', () => {
+          if (expandedTextIds.has(msg.id)) expandedTextIds.delete(msg.id);
+          else expandedTextIds.add(msg.id);
+          drawTree();
+        });
+        card.appendChild(moreBtn);
+      }
+
+      // meta: свёрнута по умолчанию (<details> без open), значения только текстом
+      if (msg.meta && typeof msg.meta === 'object' && !Array.isArray(msg.meta)) {
+        const entries = Object.entries(msg.meta);
+        if (entries.length > 0) {
+          const details = el('details', 'node-meta');
+          details.appendChild(el('summary', null, 'meta (' + entries.length + ')'));
+          entries.forEach(([key, value]) => {
+            const rendered = (value !== null && typeof value === 'object') ? JSON.stringify(value) : String(value);
+            const field = el('div', 'meta-field');
+            field.appendChild(el('strong', null, key + ':'));
+            field.appendChild(document.createTextNode(' ' + rendered));
+            details.appendChild(field);
           });
-          html += `</div>`;
+          card.appendChild(details);
         }
       }
 
-      html += `</div>`;
+      wrap.appendChild(card);
 
-      if (children.length > 0) {
-        html += `<div class="node-children">`;
-        children.forEach((child, i) => {
-          html += renderNode(child, [], false, afterClosureIds);
-        });
-        html += `</div>`;
+      if (hasChildren && !collapsed) {
+        const childrenWrap = el('div', 'node-children');
+        node.children.forEach(child => childrenWrap.appendChild(renderTreeNode(child, false, afterClosureIds)));
+        wrap.appendChild(childrenWrap);
       }
 
-      html += `</div>`;
-      return html;
+      return wrap;
     }
 
     function formatTime(iso) {

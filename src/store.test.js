@@ -198,3 +198,57 @@ test('appendMessage stores meta as JSON string in stub', async (t) => {
   });
   assert.deepStrictEqual(result.meta, { grace_until: '2026-12-21T00:00:00Z', quorum_min: 2 });
 });
+
+// --- getThread: subtree (GET /thread/:id?tree=1) ---
+
+test('getThread without options has no subtree field (API without tree=1 is unchanged)', async (t) => {
+  const messages = [
+    msg('root', 'claim', new Date('2026-12-20T10:00:00Z'), null, 'n', 'all', 'root', 'open'),
+    msg('c1', 'claim', new Date('2026-12-20T10:01:00Z'), 'root', 'n', 'all', 'c1', 'open')
+  ];
+  const thread = await withStubQuery(makeQueryFn(messages), () => storeModule.getThread('root'));
+  assert.ok(!('subtree' in thread));
+  assert.deepStrictEqual(Object.keys(thread).sort(), ['after_closure_ids', 'closed_at', 'replies', 'root_to_node', 'thread_status']);
+  assert.deepStrictEqual(thread.replies.map(m => m.id), ['c1']);
+});
+
+test('getThread includeSubtree returns all descendants of the node at any depth, created_at ASC', async (t) => {
+  const messages = [
+    msg('root', 'claim', new Date('2026-12-20T10:00:00Z'), null, 'n', 'all', 'root', 'open'),
+    msg('a', 'claim', new Date('2026-12-20T10:01:00Z'), 'root', 'n', 'all', 'a', 'open'),
+    msg('a1', 'claim', new Date('2026-12-20T10:02:00Z'), 'a', 'n', 'all', 'a1', 'open'),
+    msg('a1x', 'claim', new Date('2026-12-20T10:03:00Z'), 'a1', 'n', 'all', 'a1x', 'open'),
+    msg('a1x1', 'claim', new Date('2026-12-20T10:04:00Z'), 'a1x', 'n', 'all', 'a1x1', 'open'),
+    msg('ab', 'claim', new Date('2026-12-20T10:05:00Z'), 'a', 'n', 'all', 'ab', 'open')
+  ];
+  // subtree of 'a': a1, a1x, a1x1, ab (no root, no 'a' itself)
+  const thread = await withStubQuery(makeQueryFn(messages), () => storeModule.getThread('a', { includeSubtree: true }));
+  assert.deepStrictEqual(thread.subtree.map(m => m.id), ['a1', 'a1x', 'a1x1', 'ab']);
+  for (const m of thread.subtree) assert.ok(m.parent_id, 'parent_id must be present');
+  assert.strictEqual(thread.subtree.find(m => m.id === 'a1x1').parent_id, 'a1x');
+
+  // subtree of the root: everything below it; replies are still direct children only
+  const rootThread = await withStubQuery(makeQueryFn(messages), () => storeModule.getThread('root', { includeSubtree: true }));
+  assert.deepStrictEqual(rootThread.subtree.map(m => m.id), ['a', 'a1', 'a1x', 'a1x1', 'ab']);
+  assert.deepStrictEqual(rootThread.replies.map(m => m.id), ['a']);
+
+  // leaf: empty subtree
+  const leafThread = await withStubQuery(makeQueryFn(messages), () => storeModule.getThread('ab', { includeSubtree: true }));
+  assert.deepStrictEqual(leafThread.subtree, []);
+});
+
+test('getThread: cycle in data does not hang (visited guard)', async (t) => {
+  const messages = [
+    msg('root', 'claim', new Date('2026-12-20T10:00:00Z'), null, 'n', 'all', 'root', 'open'),
+    msg('child', 'claim', new Date('2026-12-20T10:01:00Z'), 'root', 'n', 'all', 'child', 'open'),
+    msg('cycA', 'claim', new Date('2026-12-20T10:02:00Z'), 'cycB', 'n', 'all', 'A', 'open'),
+    msg('cycB', 'claim', new Date('2026-12-20T10:03:00Z'), 'cycA', 'n', 'all', 'B', 'open')
+  ];
+  // a cycle unreachable from the root is not included
+  const thread = await withStubQuery(makeQueryFn(messages), () => storeModule.getThread('root', { includeSubtree: true }));
+  assert.deepStrictEqual(thread.subtree.map(m => m.id), ['child']);
+  // opening a node that is part of the cycle terminates and returns only the other node
+  const cyc = await withStubQuery(makeQueryFn(messages), () => storeModule.getThread('cycA', { includeSubtree: true }));
+  assert.ok(cyc);
+  assert.deepStrictEqual(cyc.subtree.map(m => m.id), ['cycB']);
+});

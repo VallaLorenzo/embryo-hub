@@ -548,3 +548,55 @@ test('Rate limit: POST /join and POST /api/onboarding/request -> 429 after 5 att
     assert.strictEqual((await call(s2, 'POST', '/api/onboarding/request', { auth: 'Bearer inv_bad', body })).status, 429);
   } finally { await s2.stop(); }
 });
+
+// --- UI-1: GET /thread/:id?tree=1 ---
+
+test('GET /thread/:id?tree=1: subtree has all descendants; without the param the response is unchanged', async () => {
+  const s = await startServer({ AUTH_KEYS: KEYS, HUB_API_KEY: 'legacy-secret' });
+  try {
+    // branch of depth 4: t1 -> t2 -> t3 -> t4, plus sibling t2b under t1
+    for (const [id, parent] of [['t1', null], ['t2', 't1'], ['t3', 't2'], ['t4', 't3'], ['t2b', 't1']]) {
+      const r = await call(s, 'POST', '/messages', { auth: ALPHA, body: { id, parent_id: parent, topic: 'tree-test', text: 'text ' + id } });
+      assert.strictEqual(r.status, 201, r.text);
+    }
+
+    // without ?tree=1: same field set, no subtree, replies = direct children only
+    const plain = await call(s, 'GET', '/thread/t1', { auth: ALPHA });
+    assert.strictEqual(plain.status, 200);
+    assert.deepStrictEqual(Object.keys(plain.json).sort(), ['after_closure_ids', 'closed_at', 'replies', 'root_to_node', 'thread_status']);
+    assert.deepStrictEqual(plain.json.root_to_node.map(m => m.id), ['t1']);
+    assert.deepStrictEqual(plain.json.replies.map(m => m.id), ['t2', 't2b']);
+
+    // with ?tree=1: the old fields stay identical, subtree carries every descendant
+    const tree = await call(s, 'GET', '/thread/t1?tree=1', { auth: ALPHA });
+    assert.strictEqual(tree.status, 200);
+    for (const key of ['root_to_node', 'replies', 'thread_status', 'closed_at', 'after_closure_ids']) {
+      assert.deepStrictEqual(tree.json[key], plain.json[key], key + ' must be unchanged with ?tree=1');
+    }
+    const sub = tree.json.subtree;
+    assert.ok(Array.isArray(sub));
+    assert.deepStrictEqual(sub.map(m => m.id).sort(), ['t2', 't2b', 't3', 't4']);
+    for (const m of sub) assert.ok(m.parent_id, 'subtree items must have parent_id');
+    assert.strictEqual(sub.find(m => m.id === 't4').parent_id, 't3');
+    // sorted by created_at ASC
+    const times = sub.map(m => new Date(m.created_at).getTime());
+    assert.deepStrictEqual(times, times.slice().sort((a, b) => a - b));
+
+    // subtree of a middle node: only its own descendants
+    const mid = await call(s, 'GET', '/thread/t2?tree=1', { auth: ALPHA });
+    assert.deepStrictEqual(mid.json.subtree.map(m => m.id), ['t3', 't4']);
+    // leaf: empty subtree
+    const leaf = await call(s, 'GET', '/thread/t4?tree=1', { auth: ALPHA });
+    assert.deepStrictEqual(leaf.json.subtree, []);
+
+    // error paths: 404 for unknown id, 401 without a key
+    assert.strictEqual((await call(s, 'GET', '/thread/nope?tree=1', { auth: ALPHA })).status, 404);
+    assert.strictEqual((await call(s, 'GET', '/thread/t1?tree=1')).status, 401);
+
+    // the page script /tree.js is served as a static JS file (no key needed)
+    const js = await call(s, 'GET', '/tree.js');
+    assert.strictEqual(js.status, 200);
+    assert.ok(/javascript/.test(js.contentType), js.contentType);
+    assert.ok(js.text.includes('buildTree'));
+  } finally { await s.stop(); }
+});
