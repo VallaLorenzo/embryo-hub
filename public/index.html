@@ -1020,11 +1020,14 @@ const contextActions = [
   },
   {
     id: 'closeTopic',
-    label: 'Закрыть все открытые ветки темы',
+    label: 'Закрыть все ветки темы',
     isAvailable(ctx) {
       if (ctx.type !== 'topic') return false;
       if (!canWrite()) return false;
-      return getRootsByTopic(ctx.id).some(r => threadStatusOf(r.id) === 'open');
+      return getRootsByTopic(ctx.id).some(r => {
+        const s = threadStatusOf(r.id);
+        return s === 'open' || s === 'closure-pending'; // N13: пункт доступен и для closure-pending
+      });
     },
     run(ctx) { return closeTopic(ctx.id); }
   },
@@ -1044,7 +1047,22 @@ const contextActions = [
 ];
 
 // N2: scope write проверяется через GET /whoami (кешируется при загрузке ключа)
-let userHasWriteScope = true; // по умолчанию — vraie, уточнится после /whoami
+let userHasWriteScope = false; // уточняется после /whoami; по умолчанию — нет права записи
+
+async function fetchWhoami() {
+  try {
+    const res = await fetch(`${API_BASE}/whoami`, { headers: getAuthHeaders() });
+    if (res.status === 401 || !res.ok) {
+      userHasWriteScope = false;
+      return;
+    }
+    const data = await res.json();
+    const scopes = Array.isArray(data.scopes) ? data.scopes : [];
+    userHasWriteScope = scopes.includes('write');
+  } catch {
+    userHasWriteScope = false;
+  }
+}
 
 function canWrite() {
   return !!apiKey && userHasWriteScope;
@@ -1147,15 +1165,20 @@ function onCtxMenuKey(e) {
     } else {
       ctxMenu.selected = ctxMenu.selected < ctxMenu.items.length - 1 ? ctxMenu.selected + 1 : 0;
     }
-    // Пропускаем disabled пункты
-    while (ctxMenu.items[ctxMenu.selected].disabled) {
+    // Пропускаем disabled пункты (защита от бесконечного цикла, если все пункты disabled — B6)
+    let steps = 0;
+    while (ctxMenu.items[ctxMenu.selected].disabled && steps < ctxMenu.items.length) {
       if (e.key === 'ArrowUp') {
         ctxMenu.selected = ctxMenu.selected > 0 ? ctxMenu.selected - 1 : ctxMenu.items.length - 1;
       } else {
         ctxMenu.selected = ctxMenu.selected < ctxMenu.items.length - 1 ? ctxMenu.selected + 1 : 0;
       }
+      steps++;
     }
-    ctxMenu.items[ctxMenu.selected].classList.add('focused');
+    // Фокус только на enabled-пункте; если такого нет — фокуса не ставим
+    if (!ctxMenu.items[ctxMenu.selected].disabled) {
+      ctxMenu.items[ctxMenu.selected].classList.add('focused');
+    }
   } else if (e.key === 'Enter') {
     e.preventDefault();
     if (ctxMenu.selected >= 0 && !ctxMenu.items[ctxMenu.selected].disabled) {
@@ -1194,7 +1217,7 @@ function closeThread(rootId) {
   return new Promise((resolve, reject) => {
     showConfirmDialog(
       'Закрыть ветку',
-      'Закрыть ветку "' + rootId + '"?',
+      'Закрыть ветку "' + escapeHtml(rootId) + '"?', // N16: escapeHtml для идентификатора ветки
       (reason) => {
         const steps = EmbryoUiActions.closeStepsForStatus(status);
         executeSteps(rootId, steps, reason, resolve, reject, 'close');
@@ -1227,7 +1250,10 @@ function closeTopic(topic) {
       'Закрыть ветки темы',
       'Закрыть ' + roots.length + ' открытую(-е) ветку(-и) темы "' + topic + '"?\n' + roots.map(r => r.id).join('\n'),
       (reason) => {
-        executeBulk(roots, ['closure-proposal', 'closure'], reason, resolve, reject, 'close');
+        executeBulk(roots, (rootId) => {
+          const s = threadStatusOf(rootId);
+          return s === 'closure-pending' ? ['closure'] : ['closure-proposal', 'closure']; // N13: для closure-pending только closure
+        }, reason, resolve, reject, 'close');
       },
       () => resolve({ cancelled: true })
     );
@@ -1256,7 +1282,7 @@ function executeSteps(rootId, steps, reason, resolve, reject, operation) {
   function next() {
     if (idx >= steps.length) { resolve({ ok: true, rootId }); return; }
     const kind = steps[idx];
-    // N12: привилегированные/server-only种类 не могут быть действиями меню
+    // N12: привилегированные/server-only виды не могут быть действиями меню
     if (EmbryoUiActions.FORBIDDEN_KINDS.has(kind)) {
       reject(new Error('Действие запрещено: ' + kind));
       return;
@@ -1270,12 +1296,13 @@ function executeSteps(rootId, steps, reason, resolve, reject, operation) {
   next();
 }
 
-function executeBulk(roots, steps, reason, resolve, reject, operation) {
+function executeBulk(roots, stepsOrFn, reason, resolve, reject, operation) {
   let success = 0, fail = 0, errors = [];
   let idx = 0;
   function next() {
     if (idx >= roots.length) { resolve({ ok: true, success, fail, errors }); return; }
     const rootId = roots[idx].id;
+    const steps = typeof stepsOrFn === 'function' ? stepsOrFn(rootId) : stepsOrFn;
     executeSteps(rootId, steps, reason, () => {
       success++;
       idx++;
@@ -1423,6 +1450,7 @@ document.addEventListener('keydown', (e) => {
         input.value = '';
         updateAuthUI();
         fetchMessages();
+        fetchWhoami(); // B5: проверить scopes ключа через /whoami
       }
     });
 
@@ -1433,10 +1461,13 @@ document.addEventListener('keydown', (e) => {
     });
 
     // Initialize auth: приоритет — sessionStorage, затем старый URL-фрагмент (один раз, потом стираем).
-    // N4: старый #key= стирать всегда, независимо от sessionStorage
+    // N4: старый #key= стирать всегда, независимо от sessionStorage.
+    // B4: значение из readApiKeyFromHash читается и используется, если ключа в памяти нет.
     apiKey = loadApiKeyFromStorage();
-    readApiKeyFromHash();
+    const legacyKey = readApiKeyFromHash();
+    if (!apiKey && legacyKey) apiKey = legacyKey;
     updateAuthUI();
+    if (apiKey) fetchWhoami(); // B5: при загрузке с ключом проверить scopes через /whoami
 
     // Initial load
     fetchMessages();

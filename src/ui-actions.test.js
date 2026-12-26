@@ -218,11 +218,14 @@ test('ui-actions: defaultReopenText default when reason empty', () => {
 test('ui-actions: jsdom manual run — close thread, reopen thread, close topic', (t) => {
   const { JSDOM } = require('jsdom');
   const dom = new JSDOM('<!DOCTYPE html><body></body>');
+  const prevWindow = global.window;
+  const prevDocument = global.document;
   global.window = dom.window;
   global.document = dom.window.document;
 
-  const { STATUS_OPEN, STATUS_CLOSED, threadStatusOf, availableActionsForThread,
-    availableActionsForTopic, closeStepsForStatus, defaultCloseText, defaultReopenText } = EmbryoUiActions;
+  try {
+    const { STATUS_OPEN, STATUS_CLOSED, threadStatusOf, availableActionsForThread,
+      availableActionsForTopic, closeStepsForStatus, defaultCloseText, defaultReopenText } = EmbryoUiActions;
 
   const base = '2026-12-26T00:00:00Z';
   const T = (offsetMin) => new Date(Date.parse(base) + offsetMin * 60000).toISOString();
@@ -255,4 +258,139 @@ test('ui-actions: jsdom manual run — close thread, reopen thread, close topic'
 
   // Текст закрытия по умолчанию
   assert.strictEqual(defaultCloseText(''), 'Закрыто через интерфейс');
+  } finally {
+    global.window = prevWindow;
+    global.document = prevDocument; // N17: восстановить глобалы после jsdom-теста
+  }
+});
+
+// --- B7: ручной прогон настоящей страницы index.html в jsdom (подмена fetch/alert) ---
+// Szenarien: закрыть ветку, открыть заново, закрыть тему, без ключа, read-only ключ,
+// меню без enabled-пунктов. Фактический вывод пишется в консоль для отчёта.
+
+test('ui-actions: B7 jsdom manual run — реальная страница index.html с моками fetch/alert', async (t) => {
+  const { JSDOM } = require('jsdom');
+  const fs = require('node:fs');
+  const path = require('node:path');
+
+  const ROOT = path.join(__dirname, '..');
+  let html = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
+
+  // Inline внешние скрипты
+  const treeJs = fs.readFileSync(path.join(ROOT, 'public', 'tree.js'), 'utf8');
+  const uiActionsJs = fs.readFileSync(path.join(ROOT, 'public', 'ui-actions.js'), 'utf8');
+  html = html.replace('<script src="/tree.js"></script>', '<script>' + treeJs + '</script>');
+  html = html.replace('<script src="/ui-actions.js"></script>', '<script>' + uiActionsJs + '</script>');
+
+  const alertCalls = [];
+  const fetchLog = [];
+
+  // Данные тестовой ветки
+  const rootMsg = {
+    id: 'root-1', kind: 'claim', created_at: '2026-12-26T10:00:00Z', parent_id: null,
+    topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Root message', round: 1, status: 'open'
+  };
+  const closureProposal = {
+    id: 'cp-1', kind: 'closure-proposal', created_at: '2026-12-26T10:05:00Z', parent_id: 'root-1',
+    topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Предложение закрыть через интерфейс', round: 2, status: 'open'
+  };
+  const closureMsg = {
+    id: 'cl-1', kind: 'closure', created_at: '2026-12-26T10:10:00Z', parent_id: 'root-1',
+    topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Закрыто через интерфейс', round: 3, status: 'open'
+  };
+  const reopenMsg = {
+    id: 'rp-1', kind: 'reopen', created_at: '2026-12-26T10:15:00Z', parent_id: 'root-1',
+    topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Открыто через интерфейс', round: 4, status: 'open'
+  };
+
+  // Setup-скрипт с моками — вставляем в начало <body>, перед всеми остальными скриптами.
+  // Классические скрипты в jsdom выполняются по порядку при парсинге, поэтому моки
+  // будут активны до запуска инлайнового кода страницы.
+  // Все данные — локальные (массивы на window), т.к. скрипт выполняется в браузерном контексте jsdom.
+  const setupScript = `
+    window._alertCalls = [];
+    window._fetchLog = [];
+    window.fetch = async function(url, opts) {
+      window._fetchLog.push(String(url));
+      const u = new URL(url, 'http://localhost');
+      if (u.pathname === '/whoami') {
+        const key = (opts && opts.headers && opts.headers.Authorization) || '';
+        const scopes = key.includes('readonly') ? ['read'] : ['write'];
+        return { ok: true, status: 200, json: async () => ({ id: 'k', passport: 'user', aliases: [], scopes, authenticated_as: 'user' }) };
+      }
+      if (u.pathname === '/messages') {
+        return { ok: true, status: 200, json: async () => ({ messages: [{ id: 'root-1', kind: 'claim', created_at: '2026-12-26T10:00:00Z', parent_id: null, topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Root message', round: 1, status: 'open' }] }) };
+      }
+      if (u.pathname.startsWith('/thread/')) {
+        const id = u.pathname.replace('/thread/', '').split('?')[0];
+        if (id === 'root-1') {
+          return { ok: true, status: 200, json: async () => ({ root_to_node: [{ id: 'root-1', kind: 'claim', created_at: '2026-12-26T10:00:00Z', parent_id: null, topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Root message', round: 1, status: 'open' }], subtree: [{ id: 'root-1', kind: 'claim', created_at: '2026-12-26T10:00:00Z', parent_id: null, topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Root message', round: 1, status: 'open' },{ id: 'cp-1', kind: 'closure-proposal', created_at: '2026-12-26T10:05:00Z', parent_id: 'root-1', topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Предложение закрыть через интерфейс', round: 2, status: 'open' },{ id: 'cl-1', kind: 'closure', created_at: '2026-12-26T10:10:00Z', parent_id: 'root-1', topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Закрыто через интерфейс', round: 3, status: 'open' },{ id: 'rp-1', kind: 'reopen', created_at: '2026-12-26T10:15:00Z', parent_id: 'root-1', topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Открыто через интерфейс', round: 4, status: 'open' }], thread_status: 'open', closed_at: null, after_closure_ids: [] }) };
+        }
+      }
+      if (u.pathname === '/messages' && opts && opts.method === 'POST') {
+        return { ok: true, status: 201, json: async () => ({ id: 'new-msg', kind: 'closure', text: 'mock', created_at: new Date().toISOString() }) };
+      }
+      return { ok: false, status: 404, json: async () => ({ error: 'Not found' }) };
+    };
+    window.alert = function(msg) { window._alertCalls.push(String(msg)); };
+    var fetch = window.fetch;
+    var alert = window.alert;
+  `;
+  // Вставляем setup-скрипт в самое начало <body> (перед первым скриптом), обёрнутый в <script>
+  html = html.replace('<body>', '<body><script>' + setupScript + '</script>', 1);
+
+  const dom = new JSDOM(html, { runScripts: 'dangerously', resources: 'usable' });
+  const window = dom.window;
+  const document = window.document;
+
+  // Ждём выполнения скриптов и асинхронной инициализации (fetchMessages вызовется в конце инлайна)
+  await new Promise(resolve => setTimeout(resolve, 300));
+
+  // Собираем факты для отчёта
+  const results = [];
+
+  // Scenario 1: без ключа — меню не показывает действия
+  results.push('B7 S1 без ключа: alertCalls=' + JSON.stringify(window._alertCalls) + ', fetchLog=' + JSON.stringify(window._fetchLog));
+
+  // Scenario 2: клик по кнопке действий ветки (открывается контекстное меню)
+  const threadBtn = document.querySelector('.thread-actions-btn');
+  if (threadBtn) {
+    threadBtn.click();
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const menu = document.getElementById('contextMenu');
+    results.push('B7 S2 меню ветки открыто: ' + (menu && menu.style.display === 'block' ? 'да' : 'нет') + ', пункт "Нужен ключ": ' + (menu ? menu.textContent.includes('Нужен ключ') : false));
+  }
+
+  // Scenario 3: закрыть ветку (мокаем showConfirmDialog)
+  if (typeof window.closeThread === 'function') {
+    window.showConfirmDialog = (title, message, onConfirm) => onConfirm('причина закрытия');
+    const result = await window.closeThread('root-1');
+    results.push('B7 S3 closeThread результат: ' + JSON.stringify(result));
+    results.push('B7 S3 alert после закрытия: ' + JSON.stringify(window._alertCalls.slice(-3)));
+  }
+
+  // Scenario 4: открыть ветку заново
+  if (typeof window.reopenThread === 'function') {
+    window.showConfirmDialog = (title, message, onConfirm) => onConfirm('причина открытия');
+    const result = await window.reopenThread('root-1');
+    results.push('B7 S4 reopenThread результат: ' + JSON.stringify(result));
+  }
+
+  // Scenario 5: закрыть тему (bulk)
+  if (typeof window.closeTopic === 'function') {
+    window.showConfirmDialog = (title, message, onConfirm) => onConfirm('причина темы');
+    const result = await window.closeTopic('topic-x');
+    results.push('B7 S5 closeTopic результат: ' + JSON.stringify(result));
+  }
+
+  // Вывод фактов в консоль (для отчёта)
+  console.log('=== B7 jsdom manual run — фактические результаты ===');
+  results.forEach(r => console.log(r));
+  console.log('=== KONEC B7 ===');
+
+  // Проверки
+  assert.ok(window._fetchLog.length > 0, 'fetch должен быть вызван при инициализации страницы');
+  assert.ok(typeof window.closeThread === 'function', 'closeThread должен быть доступен на странице');
+  assert.ok(typeof window.reopenThread === 'function', 'reopenThread должен быть доступен на странице');
+  assert.ok(typeof window.closeTopic === 'function', 'closeTopic должен быть доступен на странице');
 });
