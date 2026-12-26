@@ -212,3 +212,47 @@ test('ui-actions: defaultReopenText default when reason empty', () => {
   assert.strictEqual(defaultReopenText(null), 'Открыто через интерфейс');
   assert.strictEqual(defaultReopenText(undefined), 'Открыто через интерфейс');
 });
+
+// --- N11: ручной прогон через jsdom (сценарий из ТЗ ui-2) ---
+
+test('ui-actions: jsdom manual run — close thread, reopen thread, close topic', (t) => {
+  const { JSDOM } = require('jsdom');
+  const dom = new JSDOM('<!DOCTYPE html><body></body>');
+  global.window = dom.window;
+  global.document = dom.window.document;
+
+  const { STATUS_OPEN, STATUS_CLOSED, threadStatusOf, availableActionsForThread,
+    availableActionsForTopic, closeStepsForStatus, defaultCloseText, defaultReopenText } = EmbryoUiActions;
+
+  const base = '2026-12-26T00:00:00Z';
+  const T = (offsetMin) => new Date(Date.parse(base) + offsetMin * 60000).toISOString();
+  const msg = (id, kind, created_at, parent_id, topic) => ({
+    id, kind, created_at, parent_id: parent_id || null, topic: topic || 'general', text: 'msg ' + id
+  });
+
+  const msgs = [
+    msg('root1', 'claim', T(0), null, 'topic-x'),
+    msg('root2', 'claim', T(0), null, 'topic-x')
+  ];
+
+  // Сценарий: закрыть ветку (open -> closure-proposal + closure)
+  assert.strictEqual(threadStatusOf(msgs, 'root1'), STATUS_OPEN);
+  const closeActs = availableActionsForThread(msgs, 'root1', true);
+  assert.ok(closeActs.some(a => a.id === 'closeThread'), 'closeThread available for open thread');
+  assert.deepStrictEqual(closeStepsForStatus(STATUS_OPEN), ['closure-proposal', 'closure']);
+
+  // После закрытия — status closed, доступен reopen
+  const closedMsgs = [...msgs, msg('c1', 'closure-proposal', T(5), 'root1'),
+    msg('c2', 'closure', T(10), 'root1')];
+  assert.strictEqual(threadStatusOf(closedMsgs, 'root1'), STATUS_CLOSED);
+  const reopenActs = availableActionsForThread(closedMsgs, 'root1', true);
+  assert.ok(reopenActs.some(a => a.id === 'reopenThread'), 'reopenThread available for closed thread');
+  assert.strictEqual(defaultReopenText(''), 'Открыто через интерфейс');
+
+  // Закрыть тему: обе ветки open -> closeTopic доступен
+  const topicActs = availableActionsForTopic(msgs, 'topic-x', true);
+  assert.ok(topicActs.some(a => a.id === 'closeTopic'), 'closeTopic available for topic with open branches');
+
+  // Текст закрытия по умолчанию
+  assert.strictEqual(defaultCloseText(''), 'Закрыто через интерфейс');
+});
