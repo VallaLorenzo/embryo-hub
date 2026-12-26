@@ -183,6 +183,63 @@
       main { flex-direction: column; }
       .sidebar { width: 100%; max-height: 300px; }
     }
+
+    .topics-section { margin-top: 1.5rem; padding-top: 1rem; border-top: 1px solid #ddd; }
+    .topics-section h3 { font-size: 0.85rem; margin: 0 0 0.5rem 0; color: #666; text-transform: uppercase; letter-spacing: 0.5px; }
+
+    /* Контекстное меню действий над ветками и темами (ui-2, этап A) */
+    .context-menu {
+      position: fixed;
+      z-index: 1001;
+      background: #fff;
+      border: 1px solid #ccc;
+      border-radius: 6px;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+      min-width: 220px;
+      display: none;
+      padding: 0.4rem 0;
+    }
+    .context-menu-item {
+      display: block;
+      width: 100%;
+      padding: 0.5rem 1rem;
+      background: none;
+      border: none;
+      text-align: left;
+      cursor: pointer;
+      font-size: 0.9rem;
+      color: #333;
+    }
+    .context-menu-item:hover { background: #eef; }
+    .context-menu-item:focus { outline: 2px solid #3498db; background: #eef; }
+    .context-menu-item.disabled { color: #999; cursor: not-allowed; }
+    .context-menu-item.disabled:hover { background: #fff; }
+    .context-menu-item.focused { background: #eef; outline: 2px solid #3498db; }
+    .context-menu-divider { height: 1px; background: #ddd; margin: 0.4rem 0; }
+
+    /* Диалог подтверждения */
+    .confirm-overlay {
+      position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+      background: rgba(0,0,0,0.4); display: none; align-items: center; justify-content: center;
+      z-index: 1100;
+    }
+    .confirm-dialog {
+      background: #fff; padding: 1.5rem; border-radius: 8px; max-width: 420px; width: 90%;
+      box-shadow: 0 4px 20px rgba(0,0,0,0.25); text-align: center;
+    }
+    .confirm-dialog h3 { margin-top: 0; font-size: 1.1rem; }
+    .confirm-dialog p { margin: 0.5rem 0 1rem; color: #555; font-size: 0.9rem; white-space: pre-line; }
+    .confirm-dialog input { padding: 0.4rem; width: 80%; max-width: 300px; border: 1px solid #ddd; border-radius: 4px; font-size: 0.9rem; }
+    .confirm-actions { display: flex; gap: 0.5rem; justify-content: center; margin-top: 1rem; }
+    .confirm-actions button { padding: 0.4rem 1rem; border: 1px solid #ddd; border-radius: 4px; background: #fff; cursor: pointer; font-size: 0.9rem; }
+    .confirm-actions button.primary { background: #3498db; color: white; border-color: #3498db; }
+    .confirm-actions button.primary:hover { background: #2980b9; }
+    .confirm-actions button.danger { background: #d32f2f; color: white; border-color: #d32f2f; }
+    .confirm-actions button.danger:hover { background: #b71c1c; }
+    .confirm-actions button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    /* Подсказка о нужном ключе */
+    .ctx-no-key { color: #d32f2f; font-size: 0.8rem; margin-top: 0.5rem; text-align: center; }
   </style>
 </head>
 <body>
@@ -202,7 +259,7 @@
       <p>Введите ключ доступа или откройте страницу с фрагментом <code>#key=ВАШ_КЛЮЧ</code></p>
       <input type="password" id="apiKeyInput" placeholder="API ключ" style="padding: 0.5rem; width: 100%; max-width: 300px; margin: 0.5rem 0;">
       <button class="primary" id="authSubmit">Войти</button>
-      <p class="hint">Ключ сохраняется в URL фрагменте и не отправляется на сервер в логах</p>
+      <p class="hint">Ключ хранится в сеансе браузера и не попадает в URL</p>
     </div>
   </div>
   <main>
@@ -218,8 +275,32 @@
         <select id="fromFilter"><option value="">Все авторы</option></select>
       </div>
       <ul class="message-list" id="messageList"></ul>
+
+      <!-- Темы (ui-2, этап A) -->
+      <div class="topics-section">
+        <h3 id="topicsHeading">Темы</h3>
+        <ul class="message-list" id="topicList"></ul>
+      </div>
+
       <ul class="message-list" id="digestList" style="display: none;"></ul>
     </aside>
+
+    <!-- Контекстное меню действий над ветками и темами (ui-2, этап A) -->
+    <div class="context-menu" id="contextMenu"></div>
+    <p id="ctxNoKey" class="ctx-no-key" style="display:none">Нужен ключ с правом записи для действий над ветками</p>
+
+    <!-- Диалог подтверждения действия (ui-2, этап A) -->
+    <div class="confirm-overlay" id="confirmOverlay">
+      <div class="confirm-dialog" id="confirmDialog">
+        <h3 id="confirmTitle">Подтверждение</h3>
+        <p id="confirmMessage"></p>
+        <input type="text" id="confirmReason" placeholder="Причина (опционально)">
+        <div class="confirm-actions">
+          <button type="button" id="confirmCancel">Отмена</button>
+          <button type="button" id="confirmOk" class="primary">OK</button>
+        </div>
+      </div>
+    </div>
     <section class="content-area">
       <div class="tree-container" id="treeContainer">
         <div class="empty-state">Выберите сообщение слева, чтобы увидеть его ветку</div>
@@ -228,6 +309,7 @@
   </main>
 
   <script src="/tree.js"></script>
+  <script src="/ui-actions.js"></script>
   <script>
     const API_BASE = '';
     let allMessages = [];
@@ -237,23 +319,44 @@
     let activeView = 'messages';
     let apiKey = '';
 
-    // Read API key from URL fragment (#key=...)
+    // API key storage: in-memory variable + optional sessionStorage (never URL fragment).
+    // A8: ключ не должен попадать в URL — фрагмент больше не пишется.
+    const STORAGE_KEY = 'embryo-hub-api-key';
+
+    function loadApiKeyFromStorage() {
+      try {
+        const v = sessionStorage.getItem(STORAGE_KEY);
+        return typeof v === 'string' ? v : '';
+      } catch { return ''; }
+    }
+
+    function saveApiKeyToStorage(key) {
+      try {
+        if (key) sessionStorage.setItem(STORAGE_KEY, key);
+        else sessionStorage.removeItem(STORAGE_KEY);
+      } catch { /* sessionStorage unavailable — keep in-memory only */ }
+    }
+
+    // Read API key from URL fragment (#key=...) — только для обратной совместимости со старыми закладками.
+    // Читается один раз при загрузке и сразу стирается из адресной строки (history.replaceState).
     function readApiKeyFromHash() {
       const hash = window.location.hash.slice(1); // remove #
+      if (!hash) return '';
       const params = new URLSearchParams(hash);
-      return params.get('key') || '';
+      const key = params.get('key') || '';
+      // Стираем фрагмент из URL, чтобы ключ не остался в истории браузера
+      try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch { }
+      return key;
     }
 
-    // Save API key to URL fragment
-    function saveApiKeyToHash(key) {
-      const params = new URLSearchParams();
-      params.set('key', key);
-      window.location.hash = params.toString();
+    // Save API key to URL fragment — ЗАПРЕЩЕНО (правило 8). Ключ хранится только в памяти/ sessionStorage.
+    function saveApiKeyToHash() {
+      // intentional no-op: ключ не пишется в URL
     }
 
-    // Clear API key from hash
+    // Clear API key from hash — ЗАПРЕЩЕНО (фрагмент больше не используется).
     function clearApiKeyFromHash() {
-      window.location.hash = '';
+      // intentional no-op
     }
 
     // Get headers with API key
@@ -306,7 +409,8 @@
         const res = await fetch(`${API_BASE}/messages`, { headers: getAuthHeaders() });
         if (res.status === 401) {
           apiKey = '';
-          saveApiKeyToHash('');
+          saveApiKeyToStorage('');
+          saveApiKeyToHash(); // no-op
           updateAuthUI();
           return;
         }
@@ -325,7 +429,8 @@
         const res = await fetch(`${API_BASE}/digests`, { headers: getAuthHeaders() });
         if (res.status === 401) {
           apiKey = '';
-          saveApiKeyToHash('');
+          saveApiKeyToStorage('');
+          saveApiKeyToHash(); // no-op
           updateAuthUI();
           return;
         }
@@ -571,12 +676,61 @@
               · <span class="thread-count" title="Сообщений в ветке">${total} сообщ.</span>
             </div>
             <div class="msg-text thread-preview">${escapeHtml(m.text)}</div>
+            <button type="button" class="thread-actions-btn" data-id="${escapeHtml(m.id)}" title="Действия над веткой">⋮</button>
           </li>
         `;
       }).join('');
 
       list.querySelectorAll('li[data-id]').forEach(li => {
         li.addEventListener('click', () => selectMessage(li.dataset.id));
+      });
+
+      list.querySelectorAll('.thread-actions-btn').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          e.preventDefault();
+          const rect = btn.getBoundingClientRect();
+          openContextMenu('thread', btn.dataset.id, btn, rect.right, rect.top);
+        });
+      });
+
+      renderTopicList();
+    }
+
+    // Рендер списка тем с кнопками действий (ui-2, этап A)
+    function renderTopicList() {
+      const list = document.getElementById('topicList');
+      const topics = [...new Set(allMessages.map(m => m.topic).filter(Boolean))].sort();
+      if (topics.length === 0) {
+        list.innerHTML = '<li class="empty-state">Нет тем</li>';
+        return;
+      }
+      // N7: подсчёт статусов за один проход по корням темы
+      list.innerHTML = topics.map(topic => {
+        const roots = allMessages.filter(m => !m.parent_id && m.topic === topic);
+        let openCount = 0, closedCount = 0, pendingCount = 0;
+        for (const r of roots) {
+          const s = EmbryoUiActions.threadStatusOf(allMessages, r.id);
+          if (s === 'open') openCount++;
+          else if (s === 'closure-pending') pendingCount++;
+          else closedCount++;
+        }
+        return `
+          <li data-topic="${escapeHtml(topic)}" class="topic-item">
+            <span class="topic-name">${escapeHtml(topic)}</span>
+            <span class="topic-count">(${openCount} открыто, ${pendingCount} на закрытие, ${closedCount} закрыто)</span>
+            <button type="button" class="topic-actions-btn" data-topic="${escapeHtml(topic)}" title="Действия над темой">⋮</button>
+          </li>
+        `;
+      }).join('');
+
+      list.querySelectorAll('.topic-actions-btn').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          e.preventDefault();
+          const rect = btn.getBoundingClientRect();
+          openContextMenu('topic', btn.dataset.topic, btn, rect.right, rect.top);
+        });
       });
     }
 
@@ -614,6 +768,7 @@
         const res = await fetch(`${API_BASE}/thread/${encodeURIComponent(rootId)}?tree=1`, { headers: getAuthHeaders() });
         if (res.status === 401) {
           apiKey = '';
+          saveApiKeyToStorage('');
           saveApiKeyToHash('');
           updateAuthUI();
           return;
@@ -827,7 +982,439 @@
       return String(str).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
 
-    // Event listeners
+    // ============ ui-2, этап A: контекстное меню действий над ветками и темами ============
+
+
+// Состояние контекстного меню
+let ctxMenu = {
+  type: null,    // 'thread' | 'topic'
+  id: null,      // id корня ветки или название темы
+  anchor: null,  // DOM-якорь
+  visible: false
+};
+
+// Доступные действия меню (каждое добавляется одной записью — см. требование A1)
+const contextActions = [
+  {
+    id: 'closeThread',
+    label: 'Закрыть ветку',
+    isAvailable(ctx) {
+      if (ctx.type !== 'thread') return false;
+      if (!canWrite()) return false;
+      const s = threadStatusOf(ctx.id);
+      return s === 'open' || s === 'closure-pending';
+    },
+    run(ctx) { return closeThread(ctx.id); }
+  },
+  {
+    id: 'reopenThread',
+    label: 'Открыть ветку заново',
+    isAvailable(ctx) {
+      if (ctx.type !== 'thread') return false;
+      if (!canWrite()) return false;
+      const s = threadStatusOf(ctx.id);
+      return s === 'closed' || s === 'closed-disputed';
+    },
+    run(ctx) { return reopenThread(ctx.id); }
+  },
+  {
+    id: 'closeTopic',
+    label: 'Закрыть все ветки темы',
+    isAvailable(ctx) {
+      if (ctx.type !== 'topic') return false;
+      if (!canWrite()) return false;
+      return getRootsByTopic(ctx.id).some(r => {
+        const s = threadStatusOf(r.id);
+        return s === 'open' || s === 'closure-pending'; // N13: пункт доступен и для closure-pending
+      });
+    },
+    run(ctx) { return closeTopic(ctx.id); }
+  },
+  {
+    id: 'reopenTopic',
+    label: 'Открыть все закрытые ветки темы',
+    isAvailable(ctx) {
+      if (ctx.type !== 'topic') return false;
+      if (!canWrite()) return false;
+      return getRootsByTopic(ctx.id).some(r => {
+        const s = threadStatusOf(r.id);
+        return s === 'closed' || s === 'closed-disputed';
+      });
+    },
+    run(ctx) { return reopenTopic(ctx.id); }
+  }
+];
+
+// N2: scope write проверяется через GET /whoami (кешируется при загрузке ключа)
+let userHasWriteScope = false; // уточняется после /whoami; по умолчанию — нет права записи
+
+async function fetchWhoami() {
+  try {
+    const res = await fetch(`${API_BASE}/whoami`, { headers: getAuthHeaders() });
+    if (res.status === 401 || !res.ok) {
+      userHasWriteScope = false;
+      return;
+    }
+    const data = await res.json();
+    const scopes = Array.isArray(data.scopes) ? data.scopes : [];
+    userHasWriteScope = scopes.includes('write');
+  } catch {
+    userHasWriteScope = false;
+  }
+}
+
+function canWrite() {
+  return !!apiKey && userHasWriteScope;
+}
+
+// Статус ветки по корневому id (через EmbryoUiActions)
+function threadStatusOf(rootId) {
+  return EmbryoUiActions.threadStatusOf(allMessages, rootId);
+}
+
+function getRootsByTopic(topic) {
+  return EmbryoUiActions.getRootsByTopic(allMessages, topic);
+}
+
+// Тема корневого сообщения ветки (для передачи в postHubMessage)
+function rootTopicOf(rootId) {
+  const m = allMessages.find(m => m.id === rootId && !m.parent_id);
+  return m ? m.topic : '';
+}
+
+function openContextMenu(type, id, anchor, x, y) {
+  closeContextMenu();
+  ctxMenu = { type, id, anchor, visible: true, items: [], selected: -1 };
+  const menu = document.getElementById('contextMenu');
+  menu.innerHTML = '';
+
+  const hasWrite = canWrite();
+
+  // N2: без ключа пункты не показываются, только подсказка
+  if (!hasWrite) {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'context-menu-item disabled';
+    item.textContent = 'Нужен ключ с правом записи';
+    item.disabled = true;
+    menu.appendChild(item);
+    ctxMenu.items.push(item);
+
+    menu.style.left = Math.max(0, Math.min(x, window.innerWidth - menu.offsetWidth - 10)) + 'px';
+    menu.style.top = Math.max(0, Math.min(y, window.innerHeight - menu.offsetHeight - 10)) + 'px';
+    menu.style.display = 'block';
+
+    const noKeyEl = document.getElementById('ctxNoKey');
+    noKeyEl.style.display = 'block';
+    noKeyEl.style.left = x + 'px';
+    noKeyEl.style.top = (y + menu.offsetHeight + 5) + 'px';
+
+    ctxMenu.selected = ctxMenu.items.findIndex(i => !i.disabled);
+    document.addEventListener('keydown', onCtxMenuKey);
+    return;
+  }
+
+  // N14: показывать в меню только действия своего уровня (thread/topic)
+  const actionsForType = contextActions.filter(action => {
+    const isThreadAction = action.id.endsWith('Thread');
+    const isTopicAction = action.id.endsWith('Topic');
+    return (type === 'thread' && isThreadAction) || (type === 'topic' && isTopicAction);
+  });
+  actionsForType.forEach(action => {
+    const available = action.isAvailable({ type, id });
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'context-menu-item' + (available ? '' : ' disabled');
+    item.textContent = action.label;
+    item.disabled = !available;
+    if (!available && !hasWrite) item.title = 'Нужен ключ с правом записи';
+    item.addEventListener('click', (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      closeContextMenu();
+      if (available) runAction(action, { type, id });
+    });
+    menu.appendChild(item);
+    ctxMenu.items.push(item);
+  });
+
+  const anyAvailable = actionsForType.some(a => a.isAvailable({ type, id }));
+  if (!anyAvailable) {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'context-menu-item disabled';
+    item.textContent = hasWrite ? 'Нет доступных действий' : 'Нужен ключ с правом записи';
+    item.disabled = true;
+    menu.appendChild(item);
+    ctxMenu.items.push(item);
+  }
+
+  menu.style.left = Math.max(0, Math.min(x, window.innerWidth - menu.offsetWidth - 10)) + 'px';
+  menu.style.top = Math.max(0, Math.min(y, window.innerHeight - menu.offsetHeight - 10)) + 'px';
+  menu.style.display = 'block';
+  document.getElementById('ctxNoKey').style.display = 'none';
+
+  // B2: навигация стрелками + Enter
+  ctxMenu.selected = ctxMenu.items.findIndex(i => !i.disabled);
+  if (ctxMenu.selected >= 0) ctxMenu.items[ctxMenu.selected].classList.add('focused');
+  document.addEventListener('keydown', onCtxMenuKey);
+}
+
+function onCtxMenuKey(e) {
+  if (!ctxMenu.visible) return;
+  // Если нет ни одного enabled-пункта, стрелки игнорируются (B6)
+  const hasEnabled = ctxMenu.items.some(i => !i.disabled);
+  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+    if (!hasEnabled) return;
+    e.preventDefault();
+    if (ctxMenu.selected >= 0) ctxMenu.items[ctxMenu.selected].classList.remove('focused');
+    if (e.key === 'ArrowUp') {
+      ctxMenu.selected = ctxMenu.selected > 0 ? ctxMenu.selected - 1 : ctxMenu.items.length - 1;
+    } else {
+      ctxMenu.selected = ctxMenu.selected < ctxMenu.items.length - 1 ? ctxMenu.selected + 1 : 0;
+    }
+    // Пропускаем disabled пункты (защита от бесконечного цикла, если все пункты disabled — B6)
+    let steps = 0;
+    while (ctxMenu.items[ctxMenu.selected].disabled && steps < ctxMenu.items.length) {
+      if (e.key === 'ArrowUp') {
+        ctxMenu.selected = ctxMenu.selected > 0 ? ctxMenu.selected - 1 : ctxMenu.items.length - 1;
+      } else {
+        ctxMenu.selected = ctxMenu.selected < ctxMenu.items.length - 1 ? ctxMenu.selected + 1 : 0;
+      }
+      steps++;
+    }
+    // Фокус только на enabled-пункте; если такого нет — фокуса не ставим
+    if (!ctxMenu.items[ctxMenu.selected].disabled) {
+      ctxMenu.items[ctxMenu.selected].classList.add('focused');
+    }
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    if (ctxMenu.selected >= 0 && !ctxMenu.items[ctxMenu.selected].disabled) {
+      ctxMenu.items[ctxMenu.selected].click();
+    }
+  } else if (e.key === 'Escape') {
+    closeContextMenu();
+  }
+}
+
+function closeContextMenu() {
+  ctxMenu = { type: null, id: null, anchor: null, visible: false, items: [], selected: -1 };
+  const menu = document.getElementById('contextMenu');
+  menu.style.display = 'none';
+  document.getElementById('ctxNoKey').style.display = 'none';
+  document.removeEventListener('keydown', onCtxMenuKey);
+}
+
+function runAction(action, ctx) {
+  action.run(ctx).then(result => {
+    if (result && result.cancelled) return;
+    fetchMessages();
+    if (selectedId) renderTree(selectedId);
+    // B1: показать итог массовой операции (A4)
+    if (result && typeof result.success === 'number') {
+      const errList = result.errors.length ? '\nОшибки: ' + result.errors.map(e => e.rootId + ': ' + e.error).join('; ') : '';
+      alert('Готово: ' + result.success + ' успешно' + (result.fail ? ', ' + result.fail + ' с ошибкой' : '') + errList);
+    }
+  }).catch(err => {
+    alert('Ошибка: ' + err.message);
+  });
+}
+
+function closeThread(rootId) {
+  const status = threadStatusOf(rootId);
+  return new Promise((resolve, reject) => {
+    showConfirmDialog(
+      'Закрыть ветку',
+      'Закрыть ветку "' + escapeHtml(rootId) + '"?', // N16: escapeHtml для идентификатора ветки
+      (reason) => {
+        const steps = EmbryoUiActions.closeStepsForStatus(status);
+        executeSteps(rootId, steps, reason, resolve, reject, 'close');
+      },
+      () => resolve({ cancelled: true })
+    );
+  });
+}
+
+function reopenThread(rootId) {
+  return new Promise((resolve, reject) => {
+    showConfirmDialog(
+      'Открыть ветку заново',
+      'Открыть ветку "' + escapeHtml(rootId) + '" заново?',
+      (reason) => {
+        executeSteps(rootId, ['reopen'], reason, resolve, reject, 'reopen');
+      },
+      () => resolve({ cancelled: true })
+    );
+  });
+}
+
+function closeTopic(topic) {
+  const roots = getRootsByTopic(topic).filter(r => {
+    const s = threadStatusOf(r.id);
+    return s === 'open' || s === 'closure-pending';
+  });
+  return new Promise((resolve, reject) => {
+    showConfirmDialog(
+      'Закрыть ветки темы',
+      'Закрыть ' + roots.length + ' открытую(-е) ветку(-и) темы "' + topic + '"?\n' + roots.map(r => r.id).join('\n'),
+      (reason) => {
+        executeBulk(roots, (rootId) => {
+          const s = threadStatusOf(rootId);
+          return s === 'closure-pending' ? ['closure'] : ['closure-proposal', 'closure']; // N13: для closure-pending только closure
+        }, reason, resolve, reject, 'close');
+      },
+      () => resolve({ cancelled: true })
+    );
+  });
+}
+
+function reopenTopic(topic) {
+  const roots = getRootsByTopic(topic).filter(r => {
+    const s = threadStatusOf(r.id);
+    return s === 'closed' || s === 'closed-disputed';
+  });
+  return new Promise((resolve, reject) => {
+    showConfirmDialog(
+      'Открыть ветки темы заново',
+      'Открыть ' + roots.length + ' закрытую(-е) ветку(-и) темы "' + topic + '" заново?\n' + roots.map(r => r.id).join('\n'),
+      (reason) => {
+        executeBulk(roots, ['reopen'], reason, resolve, reject, 'reopen');
+      },
+      () => resolve({ cancelled: true })
+    );
+  });
+}
+
+function executeSteps(rootId, steps, reason, resolve, reject, operation) {
+  let idx = 0;
+  function next() {
+    if (idx >= steps.length) { resolve({ ok: true, rootId }); return; }
+    const kind = steps[idx];
+    // N12: привилегированные/server-only виды не могут быть действиями меню
+    if (EmbryoUiActions.FORBIDDEN_KINDS.has(kind)) {
+      reject(new Error('Действие запрещено: ' + kind));
+      return;
+    }
+    const text = (operation === 'reopen' ? EmbryoUiActions.defaultReopenText(reason) : EmbryoUiActions.defaultCloseText(reason));
+    postHubMessage(kind, rootId, text, rootTopicOf(rootId)).then(() => {
+      idx++;
+      next();
+    }).catch(reject);
+  }
+  next();
+}
+
+function executeBulk(roots, stepsOrFn, reason, resolve, reject, operation) {
+  let success = 0, fail = 0, errors = [];
+  let idx = 0;
+  function next() {
+    if (idx >= roots.length) { resolve({ ok: true, success, fail, errors }); return; }
+    const rootId = roots[idx].id;
+    const steps = typeof stepsOrFn === 'function' ? stepsOrFn(rootId) : stepsOrFn;
+    executeSteps(rootId, steps, reason, () => {
+      success++;
+      idx++;
+      next();
+    }, (err) => {
+      fail++;
+      errors.push({ rootId, error: err.message });
+      idx++;
+      next();
+    }, operation);
+  }
+  next();
+}
+
+function postHubMessage(kind, parentId, text, topic) {
+  return fetch(`${API_BASE}/messages`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({
+      kind,
+      parent_id: parentId,
+      text,
+      topic: topic || '',
+      to: 'all'
+    })
+  }).then(res => {
+    if (res.status === 401) {
+      apiKey = '';
+      saveApiKeyToStorage('');
+      saveApiKeyToHash();
+      updateAuthUI();
+      throw new Error('Требуется авторизация');
+    }
+    if (!res.ok) {
+      return res.text().then(t => { throw new Error(t || 'Ошибка ' + res.status); });
+    }
+    return res.json();
+  });
+}
+
+// Диалог подтверждения (ui-2, этап A)
+function showConfirmDialog(title, message, onConfirm, onCancel) {
+  const overlay = document.getElementById('confirmOverlay');
+  const dialog = document.getElementById('confirmDialog');
+  const titleEl = document.getElementById('confirmTitle');
+  const msgEl = document.getElementById('confirmMessage');
+  const reasonEl = document.getElementById('confirmReason');
+  const okBtn = document.getElementById('confirmOk');
+  const cancelBtn = document.getElementById('confirmCancel');
+
+  titleEl.textContent = title;
+  msgEl.textContent = message;
+  reasonEl.value = '';
+  overlay.style.display = 'flex';
+  reasonEl.focus();
+
+  function cleanup() {
+    overlay.style.display = 'none';
+    okBtn.removeEventListener('click', onOkClick);
+    cancelBtn.removeEventListener('click', onCancelClick);
+    reasonEl.removeEventListener('keydown', onReasonKey);
+    overlay.removeEventListener('click', onOverlayClick);
+  }
+
+  function onOkClick() {
+    cleanup();
+    onConfirm(reasonEl.value.trim());
+  }
+
+  function onCancelClick() {
+    cleanup();
+    onCancel();
+  }
+
+  function onReasonKey(e) {
+    if (e.key === 'Enter') onOkClick();
+    if (e.key === 'Escape') onCancelClick();
+  }
+
+  function onOverlayClick(e) {
+    if (e.target === overlay) onCancelClick();
+  }
+
+  okBtn.addEventListener('click', onOkClick);
+  cancelBtn.addEventListener('click', onCancelClick);
+  reasonEl.addEventListener('keydown', onReasonKey);
+  overlay.addEventListener('click', onOverlayClick);
+}
+
+// Закрытие меню по клику вне и по Esc
+document.addEventListener('click', (e) => {
+  const menu = document.getElementById('contextMenu');
+  if (ctxMenu.visible && !menu.contains(e.target) && e.target !== ctxMenu.anchor) {
+    closeContextMenu();
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && ctxMenu.visible) closeContextMenu();
+});
+
+// ================================================================
+
+// Event listeners
     document.getElementById('refreshBtn').addEventListener('click', () => {
       if (activeView === 'digests') {
         fetchDigests();
@@ -866,10 +1453,12 @@
       const key = input.value.trim();
       if (key) {
         apiKey = key;
-        saveApiKeyToHash(key);
+        saveApiKeyToStorage(key);
+        saveApiKeyToHash(); // no-op: ключ не пишется в URL
         input.value = '';
         updateAuthUI();
         fetchMessages();
+        fetchWhoami(); // B5: проверить scopes ключа через /whoami
       }
     });
 
@@ -879,9 +1468,14 @@
       }
     });
 
-    // Initialize auth from URL fragment
-    apiKey = readApiKeyFromHash();
+    // Initialize auth: приоритет — sessionStorage, затем старый URL-фрагмент (один раз, потом стираем).
+    // N4: старый #key= стирать всегда, независимо от sessionStorage.
+    // B4: значение из readApiKeyFromHash читается и используется, если ключа в памяти нет.
+    apiKey = loadApiKeyFromStorage();
+    const legacyKey = readApiKeyFromHash();
+    if (!apiKey && legacyKey) apiKey = legacyKey;
     updateAuthUI();
+    if (apiKey) fetchWhoami(); // B5: при загрузке с ключом проверить scopes через /whoami
 
     // Initial load
     fetchMessages();

@@ -267,7 +267,14 @@ function createMcpHandler({ store, readBody, sendJson }) {
 
     // B3: resolve agent from path /mcp/<name> or X-Agent-Name header
     const m = String(url.pathname || '').match(/^\/mcp\/([^/]+)(?:\/|$)/);
-    const pathAgent = m ? decodeURIComponent(m[1]) : null;
+    let pathAgent = null;
+    if (m) {
+      try {
+        pathAgent = decodeURIComponent(m[1]);
+      } catch {
+        throw new Error('Invalid agent name in URL');
+      }
+    }
     const headerAgent = req.headers && req.headers['x-agent-name'] ? String(req.headers['x-agent-name']) : null;
     const requestAgent = pathAgent || headerAgent || null;
 

@@ -12,5 +12,8 @@
   "dependencies": {
     "dotenv": "^18.0.10",
     "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "jsdom": "^31.3.0"
   }
 }
