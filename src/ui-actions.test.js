@@ -265,17 +265,19 @@ test('ui-actions: jsdom manual run — close thread, reopen thread, close topic'
 });
 
 // --- B7: ручной прогон настоящей страницы index.html в jsdom (подмена fetch/alert) ---
-// Szenarien: без ключа (S1), read-only ключ (S2), стрелки при всех disabled (S3),
-// закрыть ветку write-ключом (S4), alert «Готово: N успешно» (S6). Фактический вывод в отчёте.
+// Szenarien: без ключа (S1), read-only ключ (S2), стрелки при всех disabled (S3 с защитным таймаутом),
+// закрыть ветку write-ключом (S4), закрыть тему (S5), closure-pending → только closure (S6 — N13).
+// Фактический вывод в отчёте.
 
 test('ui-actions: B7 jsdom manual run — реальная страница index.html с моками fetch/alert', async (t) => {
   const { JSDOM } = require('jsdom');
   const fs = require('node:fs');
   const path = require('node:path');
+  const { spawnSync } = require('node:child_process');
 
   const ROOT = path.join(__dirname, '..');
 
-  function loadPage(keyType, hash) {
+  function loadPage(keyType, hash, rootStatus = 'open') {
     let html = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
 
     // Inline внешние скрипты
@@ -285,7 +287,7 @@ test('ui-actions: B7 jsdom manual run — реальная страница inde
     html = html.replace('<script src="/ui-actions.js"></script>', '<script>' + uiActionsJs + '</script>');
 
     const alertCalls = [];
-    const fetchLog = [];  // {url, method, body}
+    const fetchLog = [];  // {url, method, body, auth}
 
     const keySetup = keyType === 'write'
       ? "window.sessionStorage.setItem('embryo-hub-api-key', 'ak_write_test');"
@@ -295,8 +297,31 @@ test('ui-actions: B7 jsdom manual run — реальная страница inde
 
     const hashSetup = hash ? 'window.location.hash = ' + JSON.stringify(hash) + ';' : '';
 
+    const rootSubtree = rootStatus === 'open'
+      ? JSON.stringify([
+          { id: 'root-1', kind: 'claim', created_at: '2026-12-26T10:00:00Z', parent_id: null, topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Root message', round: 1, status: 'open' },
+          { id: 'cp-1', kind: 'closure-proposal', created_at: '2026-12-26T10:05:00Z', parent_id: 'root-1', topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Предложение закрыть через интерфейс', round: 2, status: 'open' },
+          { id: 'cl-1', kind: 'closure', created_at: '2026-12-26T10:10:00Z', parent_id: 'root-1', topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Закрыто через интерфейс', round: 3, status: 'open' },
+          { id: 'rp-1', kind: 'reopen', created_at: '2026-12-26T10:15:00Z', parent_id: 'root-1', topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Открыто через интерфейс', round: 4, status: 'open' }
+        ])
+      : JSON.stringify([
+          { id: 'root-1', kind: 'claim', created_at: '2026-12-26T10:00:00Z', parent_id: null, topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Root message', round: 1, status: 'closure-pending' },
+          { id: 'cp-1', kind: 'closure-proposal', created_at: '2026-12-26T10:05:00Z', parent_id: 'root-1', topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Предложение закрыть через интерфейс', round: 2, status: 'open' }
+        ]);
+
+    const threadStatus = rootStatus === 'closure-pending' ? 'closure-pending' : 'open';
+
     // Setup-скрипт с моками — вставляем в начало <body>, перед всеми остальными скриптами.
     // Все данные локальные, т.к. скрипт выполняется в браузерном контексте jsdom.
+    const messagesJson = rootStatus === 'closure-pending'
+      ? JSON.stringify([
+          { id: 'root-1', kind: 'claim', created_at: '2026-12-26T10:00:00Z', parent_id: null, topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Root message', round: 1, status: 'closure-pending' },
+          { id: 'cp-1', kind: 'closure-proposal', created_at: '2026-12-26T10:05:00Z', parent_id: 'root-1', topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Предложение закрыть через интерфейс', round: 2, status: 'open' }
+        ])
+      : JSON.stringify([
+          { id: 'root-1', kind: 'claim', created_at: '2026-12-26T10:00:00Z', parent_id: null, topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Root message', round: 1, status: 'open' }
+        ]);
+
     const setupScript = `
       ${hashSetup}
       window._alertCalls = [];
@@ -304,7 +329,7 @@ test('ui-actions: B7 jsdom manual run — реальная страница inde
       ${keySetup}
       window.fetch = async function(url, opts) {
         const m = opts || {};
-        window._fetchLog.push({url: String(url), method: m.method || 'GET', body: m.body});
+        window._fetchLog.push({url: String(url), method: m.method || 'GET', body: m.body, auth: (m.headers && m.headers.Authorization) || ''});
         const u = new URL(url, 'http://localhost');
         if (u.pathname === '/whoami') {
           const key = (m.headers && m.headers.Authorization) || '';
@@ -315,12 +340,13 @@ test('ui-actions: B7 jsdom manual run — реальная страница inde
           return { ok: true, status: 201, json: async () => ({ id: 'new-msg', kind: 'closure', text: 'mock', created_at: new Date().toISOString() }) };
         }
         if (u.pathname === '/messages') {
-          return { ok: true, status: 200, json: async () => ({ messages: [{ id: 'root-1', kind: 'claim', created_at: '2026-12-26T10:00:00Z', parent_id: null, topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Root message', round: 1, status: 'open' }] }) };
+          const msgs = ${messagesJson};
+          return { ok: true, status: 200, json: async () => ({ messages: msgs }) };
         }
         if (u.pathname.startsWith('/thread/')) {
           const id = u.pathname.replace('/thread/', '').split('?')[0];
           if (id === 'root-1') {
-            return { ok: true, status: 200, json: async () => ({ root_to_node: [{ id: 'root-1', kind: 'claim', created_at: '2026-12-26T10:00:00Z', parent_id: null, topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Root message', round: 1, status: 'open' }], subtree: [{ id: 'root-1', kind: 'claim', created_at: '2026-12-26T10:00:00Z', parent_id: null, topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Root message', round: 1, status: 'open' },{ id: 'cp-1', kind: 'closure-proposal', created_at: '2026-12-26T10:05:00Z', parent_id: 'root-1', topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Предложение закрыть через интерфейс', round: 2, status: 'open' },{ id: 'cl-1', kind: 'closure', created_at: '2026-12-26T10:10:00Z', parent_id: 'root-1', topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Закрыто через интерфейс', round: 3, status: 'open' },{ id: 'rp-1', kind: 'reopen', created_at: '2026-12-26T10:15:00Z', parent_id: 'root-1', topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Открыто через интерфейс', round: 4, status: 'open' }], thread_status: 'open', closed_at: null, after_closure_ids: [] }) };
+            return { ok: true, status: 200, json: async () => ({ root_to_node: [{ id: 'root-1', kind: 'claim', created_at: '2026-12-26T10:00:00Z', parent_id: null, topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Root message', round: 1, status: '${rootStatus}' }], subtree: ${rootSubtree}, thread_status: '${threadStatus}', closed_at: null, after_closure_ids: [] }) };
           }
         }
         return { ok: false, status: 404, json: async () => ({ error: 'Not found' }) };
@@ -339,13 +365,14 @@ test('ui-actions: B7 jsdom manual run — реальная страница inde
 
   // --- S1: без ключа — hash пуст, GET /messages без ключа, /whoami не вызывается (B4) ---
   {
-    const { window, document, fetchLog } = loadPage('none');
+    const { window, fetchLog } = loadPage('none');
     await new Promise(resolve => setTimeout(resolve, 300));
 
     assert.strictEqual(window.location.hash, '', 'S1: hash пуст после загрузки (B4/A8 — ключ не в URL)');
 
     const getMsgs = fetchLog.filter(e => e.url.endsWith('/messages') && e.method === 'GET');
     assert.ok(getMsgs.length > 0, 'S1: GET /messages вызван при инициализации');
+    assert.strictEqual(getMsgs.filter(e => e.auth).length, 0, 'S1: у GET /messages нет Authorization (B4)');
 
     const whoamiCalls = fetchLog.filter(e => e.url.endsWith('/whoami'));
     assert.strictEqual(whoamiCalls.length, 0, 'S1: /whoami не вызывается без ключа');
@@ -381,35 +408,39 @@ test('ui-actions: B7 jsdom manual run — реальная страница inde
 
     const items = Array.from(menu.querySelectorAll('.context-menu-item'));
     const disabledItems = items.filter(i => i.disabled);
-    assert.ok(disabledItems.length >= 1, 'S2: есть disabled пункты');
-    assert.ok(items.some(i => i.textContent.includes('Нужен ключ с правом записи')), 'S2: пункт "Нужен ключ с правом записи"');
+    const enabledItems = items.filter(i => !i.disabled);
+    assert.strictEqual(items.length, 1, 'S2: единственный пункт меню (все disabled)');
+    assert.strictEqual(enabledItems.length, 0, 'S2: enabled пунктов нет (enabled===0)');
+    assert.strictEqual(disabledItems.length, 1, 'S2: один disabled пункт');
+    assert.ok(items[0].textContent.includes('Нужен ключ с правом записи'), 'S2: пункт "Нужен ключ с правом записи"');
+
+    const whoamiCalls = fetchLog.filter(e => e.url.endsWith('/whoami'));
+    assert.ok(whoamiCalls.length > 0, 'S2: /whoami вызван с read-only ключом');
+    assert.ok(whoamiCalls[0].auth.includes('ak_readonly_test'), 'S2: Authorization送出 read-only ключа');
 
     const posts = fetchLog.filter(e => e.method === 'POST');
     assert.strictEqual(posts.length, 0, 'S2: нет POST при read-only ключе (B5 — canWrite по scopes)');
 
-    console.log('B7 S2 read-only ключ: disabled=' + disabledItems.length + ', POST=' + posts.length);
+    console.log('B7 S2 read-only ключ: items=' + items.length + ', enabled=' + enabledItems.length + ', disabled=' + disabledItems.length + ', POST=' + posts.length);
   }
 
-  // --- S3: ArrowDown при всех disabled не зацикливается (B6) ---
+  // --- S3: ArrowDown при всех disabled не зацикливается (B6) — под защитным таймаутом ---
   {
-    const { window, document } = loadPage('readonly');
-    await new Promise(resolve => setTimeout(resolve, 300));
+    // assert onCtxMenuKey существует на странице
+    const { window: w1 } = loadPage('readonly');
+    await new Promise(resolve => setTimeout(resolve, 200));
+    assert.strictEqual(typeof w1.onCtxMenuKey, 'function', 'S3: onCtxMenuKey функция на странице');
 
-    const threadBtn = document.querySelector('.thread-actions-btn');
-    threadBtn.click();
-    await new Promise(resolve => setTimeout(resolve, 100));
+    // Запускаем S3 в отдельном процессе с таймаутом 8 с — при зацикливании процесс убьётся и assert.fail()
+    const result = spawnSync(process.execPath, [
+      path.join(ROOT, 'test', 'b7-s3-arrowdown.js')
+    ], { timeout: 8000, encoding: 'utf8' });
 
-    // Нажимаем ArrowDown 100 раз — должен вернуться быстро, не зациклившись
-    const start = Date.now();
-    for (let i = 0; i < 100; i++) {
-      if (typeof window.onCtxMenuKey === 'function') {
-        window.onCtxMenuKey({ key: 'ArrowDown', preventDefault: () => {} });
-      }
+    if (result.status === null && result.signal === 'SIGTERM') {
+      assert.fail('S3: процесс завис (SIGTERM по таймауту 8 с) — бесконечный цикл при нажатии стрелок (B6 регрессия)');
     }
-    const elapsed = Date.now() - start;
-    assert.ok(elapsed < 5000, 'S3: ArrowDown при всех disabled не зацикливается (' + elapsed + 'мс)');
-
-    console.log('B7 S3: 100× ArrowDown при всех disabled за ' + elapsed + 'мс (B6 защита)');
+    assert.strictEqual(result.status, 0, 'S3: дочерний процесс завершён успешно: ' + (result.stderr || ''));
+    console.log('B7 S3: дочерний процесс завершён за ' + (result.status === 0 ? 'OK' : 'FAIL') + ' (B6 защита)');
   }
 
   // --- S4: write-ключ — клик по пункту меню «Закрыть ветку», runAction, POST полями ---
@@ -446,18 +477,21 @@ test('ui-actions: B7 jsdom manual run — реальная страница inde
     assert.strictEqual(firstPost.kind, 'closure-proposal', 'S4: первый POST kind = closure-proposal');
     assert.strictEqual(firstPost.parent_id, 'root-1', 'S4: первый POST parent_id = root-1');
     assert.strictEqual(firstPost.topic, 'topic-x', 'S4: первый POST topic = topic-x (N6)');
+    assert.strictEqual(firstPost.text, 'Закрыто через интерфейс', 'S4: первый POST text «Закрыто через интерфейс»');
+    assert.strictEqual(posts[0].auth, 'Bearer ak_write_test', 'S4: первый POST Authorization: Bearer ak_write_test');
 
     // Второй POST — closure
     const secondPost = JSON.parse(posts[1].body);
     assert.strictEqual(secondPost.kind, 'closure', 'S4: второй POST kind = closure');
     assert.strictEqual(secondPost.parent_id, 'root-1', 'S4: второй POST parent_id = root-1');
     assert.strictEqual(secondPost.topic, 'topic-x', 'S4: второй POST topic = topic-x');
-    assert.strictEqual(secondPost.text, 'Закрыто через интерфейс', 'S4: текст закрытия по умолчанию');
+    assert.strictEqual(secondPost.text, 'Закрыто через интерфейс', 'S4: второй POST text «Закрыто через интерфейс»');
+    assert.strictEqual(posts[1].auth, 'Bearer ak_write_test', 'S4: второй POST Authorization: Bearer ak_write_test');
 
     console.log('B7 S4 closeThread через меню: POST=' + posts.length);
   }
 
-  // --- S5: write-ключ — клик по пункту меню темы «Закрыть все ветки темы», alert «Готово: N успешно» ---
+  // --- S5: write-ключ — клик по пункту меню темы «Закрыть все ветки темы», alert «Готово: 1 успешно» ---
   {
     const { window, document, fetchLog, alertCalls } = loadPage('write');
     await new Promise(resolve => setTimeout(resolve, 300));
@@ -486,11 +520,49 @@ test('ui-actions: B7 jsdom manual run — реальная страница inde
     const posts = fetchLog.filter(e => e.method === 'POST');
     assert.ok(posts.length >= 1, 'S5: ушел >= 1 POST (закрытие ветки темы)');
 
-    // S5: alert «Готово: 1 успешно»
+    // S5: alert === «Готово: 1 успешно»
     const readyAlert = alertCalls.find(a => a.includes('Готово:'));
     assert.ok(readyAlert, 'S5: есть alert "Готово:"');
-    assert.ok(readyAlert.includes('успешно'), 'S5: alert содержит "успешно"');
+    assert.strictEqual(readyAlert, 'Готово: 1 успешно', 'S5: alert ровно "Готово: 1 успешно"');
 
     console.log('B7 S5 closeTopic через меню: POST=' + posts.length + ', alert=' + JSON.stringify(readyAlert));
+  }
+
+  // --- S6 (N13): корень в статусе closure-pending — только closure в POST'ах темы ---
+  {
+    const { window, document, fetchLog, alertCalls } = loadPage('write', undefined, 'closure-pending');
+    await new Promise(resolve => setTimeout(resolve, 300));
+
+    const topicBtn = document.querySelector('.topic-actions-btn');
+    assert.ok(topicBtn, 'S6: кнопка действий темы найдена (closure-pending корень)');
+    topicBtn.click();
+    await new Promise(resolve => setTimeout(resolve, 100));
+
+    const menu = document.getElementById('contextMenu');
+    assert.strictEqual(menu.style.display, 'block', 'S6: меню темы открыто');
+
+    const items = Array.from(menu.querySelectorAll('.context-menu-item'));
+    const closeTopicItem = items.find(i => i.textContent === 'Закрыть все ветки темы' && !i.disabled);
+    assert.ok(closeTopicItem, 'S6: пункт "Закрыть все ветки темы" enabled для closure-pending (N13)');
+
+    window.showConfirmDialog = (title, message, onConfirm) => onConfirm('');
+
+    closeTopicItem.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    await new Promise(resolve => setTimeout(resolve, 800));
+
+    const posts = fetchLog.filter(e => e.method === 'POST');
+    assert.ok(posts.length >= 1, 'S6: ушел >= 1 POST');
+
+    // Каждый POST должен иметь kind = closure (только closure для closure-pending, N13)
+    for (const p of posts) {
+      const body = JSON.parse(p.body);
+      assert.strictEqual(body.kind, 'closure', 'S6: POST kind = closure только для closure-pending (N13), получен ' + body.kind);
+    }
+
+    const readyAlert = alertCalls.find(a => a.includes('Готово:'));
+    assert.ok(readyAlert, 'S6: есть alert "Готово:"');
+    assert.strictEqual(readyAlert, 'Готово: 1 успешно', 'S6: alert ровно "Готово: 1 успешно"');
+
+    console.log('B7 S6 closure-pending: POST=' + posts.length + ', все kind=closure (N13), alert=' + JSON.stringify(readyAlert));
   }
 });
