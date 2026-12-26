@@ -600,3 +600,36 @@ test('GET /thread/:id?tree=1: subtree has all descendants; without the param the
     assert.ok(js.text.includes('buildTree'));
   } finally { await s.stop(); }
 });
+
+// --- inbox-since: GET /inbox/:agent since handling ---
+
+test('GET /inbox/:agent without ?since -> 200 (was 400: null reached getInbox as since)', async () => {
+  const s = await startServer({ AUTH_KEYS: KEYS, HUB_API_KEY: 'legacy-secret' });
+  try {
+    const r = await call(s, 'GET', '/inbox/alpha', { auth: ALPHA });
+    assert.strictEqual(r.status, 200, r.text);
+    assert.strictEqual(r.json.agent, 'alpha');
+    assert.ok(Array.isArray(r.json.messages));
+  } finally { await s.stop(); }
+});
+
+test('GET /inbox/:agent with ?since= (empty) -> 200 like no since; with invalid since -> 400', async () => {
+  const s = await startServer({ AUTH_KEYS: KEYS, HUB_API_KEY: 'legacy-secret' });
+  try {
+    const post = await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ to: 'alpha' }) });
+    assert.strictEqual(post.status, 201, post.text);
+
+    const empty = await call(s, 'GET', '/inbox/alpha?since=', { auth: ALPHA });
+    assert.strictEqual(empty.status, 200, empty.text);
+    assert.strictEqual(empty.json.agent, 'alpha');
+    assert.ok(Array.isArray(empty.json.messages));
+    assert.ok(empty.json.messages.some(m => m.id === post.json.id), 'no since filter means the new personal message is included');
+
+    const valid = await call(s, 'GET', '/inbox/alpha?since=2026-12-20T00:00:00.000Z', { auth: ALPHA });
+    assert.strictEqual(valid.status, 200, valid.text);
+
+    const bad = await call(s, 'GET', '/inbox/alpha?since=not-a-date', { auth: ALPHA });
+    assert.strictEqual(bad.status, 400, bad.text);
+    assert.ok(/Invalid since parameter/.test(bad.json.error), bad.text);
+  } finally { await s.stop(); }
+});

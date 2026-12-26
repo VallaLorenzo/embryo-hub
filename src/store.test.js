@@ -252,3 +252,169 @@ test('getThread: cycle in data does not hang (visited guard)', async (t) => {
   assert.ok(cyc);
   assert.deepStrictEqual(cyc.subtree.map(m => m.id), ['cycB']);
 });
+
+// --- getInbox / since tests (task inbox-since) ---
+// The stub below does NOT just filter parameters in JS: it parses the WHERE clause
+// with SQL precedence (AND binds tighter than OR) and evaluates parenthesised groups
+// as a unit. If the parentheses around `to_agent = $1 OR to_agent = $2` are dropped,
+// the SQL becomes `to_agent = $1 OR to_agent = $2 AND created_at > $3`, the personal
+// branch stops being filtered by since, and the "personal message older than since"
+// test fails — i.e. the mutation is caught.
+
+function splitTopLevel(expr, op) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  const token = ` ${op} `;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+    else if (depth === 0 && expr.startsWith(token, i)) {
+      parts.push(expr.slice(start, i));
+      i += token.length - 1;
+      start = i + 1;
+    }
+  }
+  parts.push(expr.slice(start));
+  return parts.map(p => p.trim());
+}
+
+function isWrappedInParens(expr) {
+  if (!expr.startsWith('(') || !expr.endsWith(')')) return false;
+  let depth = 0;
+  for (let i = 0; i < expr.length; i++) {
+    if (expr[i] === '(') depth++;
+    else if (expr[i] === ')') {
+      depth--;
+      if (depth === 0 && i < expr.length - 1) return false;
+    }
+  }
+  return depth === 0;
+}
+
+function evalInboxCondition(expr, row, params) {
+  const orParts = splitTopLevel(expr, 'OR');
+  if (orParts.length > 1) return orParts.some(p => evalInboxCondition(p, row, params));
+  const andParts = splitTopLevel(expr, 'AND');
+  if (andParts.length > 1) return andParts.every(p => evalInboxCondition(p, row, params));
+  const e = expr.trim();
+  if (isWrappedInParens(e)) return evalInboxCondition(e.slice(1, -1), row, params);
+  const eq = e.match(/^to_agent\s*=\s*\$(\d+)$/);
+  if (eq) return row.to_agent === params[Number(eq[1]) - 1];
+  const gt = e.match(/^created_at\s*>\s*\$(\d+)$/);
+  if (gt) return row.created_at > new Date(params[Number(gt[1]) - 1]);
+  throw new Error('cannot evaluate WHERE atom: ' + e);
+}
+
+function makeInboxQueryFn(messages) {
+  const rows = messages.map(m => ({
+    id: m.id,
+    parent_id: m.parent_id || null,
+    topic: m.topic || 'general',
+    round: m.round || 1,
+    from_agent: m.from || 'coordinator',
+    to_agent: m.to || 'all',
+    kind: m.kind || 'claim',
+    status: m.status || 'open',
+    created_at: m.created_at instanceof Date ? m.created_at : new Date(m.created_at),
+    text: m.text || '',
+    meta: m.meta || null
+  }));
+  const calls = [];
+  const query = async (sql, params = []) => {
+    const s = String(sql || '').trim();
+    const m = s.match(/^SELECT \* FROM messages WHERE (.*?) ORDER BY created_at ASC$/);
+    if (!m) throw new Error('unexpected inbox SQL shape: ' + s);
+    calls.push({ sql: s, params: [...params] });
+    return {
+      rows: rows
+        .filter(r => evalInboxCondition(m[1], r, params))
+        .sort((a, b) => new Date(a.created_at) - new Date(b.created_at))
+    };
+  };
+  return { query, calls };
+}
+
+const SINCE = '2026-12-20T10:05:00.000Z';
+const inboxFixture = () => [
+  msg('p-old', 'claim', new Date('2026-12-20T10:01:00Z'), null, 'claude', 'deepseek', 'old personal', 'open'),
+  msg('p-new', 'claim', new Date('2026-12-20T10:06:00Z'), null, 'claude', 'deepseek', 'new personal', 'open'),
+  msg('all-old', 'claim', new Date('2026-12-20T10:02:00Z'), null, 'claude', 'all', 'old all', 'open'),
+  msg('all-new', 'claim', new Date('2026-12-20T10:07:00Z'), null, 'claude', 'all', 'new all', 'open'),
+  msg('other-old', 'claim', new Date('2026-12-20T10:03:00Z'), null, 'claude', 'nemotron', 'old other', 'open'),
+  msg('other-new', 'claim', new Date('2026-12-20T10:08:00Z'), null, 'claude', 'nemotron', 'new other', 'open')
+];
+
+test('getInbox (а): personal message older than since is NOT returned', async (t) => {
+  const stub = makeInboxQueryFn(inboxFixture());
+  const list = await withStubQuery(stub.query, () => storeModule.getInbox('deepseek', { since: SINCE }));
+  assert.ok(!list.some(m => m.id === 'p-old'), 'p-old must be filtered by since');
+});
+
+test('getInbox (б): personal message newer than since is returned', async (t) => {
+  const stub = makeInboxQueryFn(inboxFixture());
+  const list = await withStubQuery(stub.query, () => storeModule.getInbox('deepseek', { since: SINCE }));
+  assert.ok(list.some(m => m.id === 'p-new'), 'p-new must be returned');
+});
+
+test('getInbox (в): to=all older than since excluded, newer returned', async (t) => {
+  const stub = makeInboxQueryFn(inboxFixture());
+  const list = await withStubQuery(stub.query, () => storeModule.getInbox('deepseek', { since: SINCE }));
+  assert.ok(!list.some(m => m.id === 'all-old'), 'all-old must be excluded');
+  assert.ok(list.some(m => m.id === 'all-new'), 'all-new must be returned');
+  assert.deepStrictEqual(list.map(m => m.id), ['p-new', 'all-new']);
+});
+
+test('getInbox (г): without since returns everything addressed to the agent and to=all', async (t) => {
+  const stub = makeInboxQueryFn(inboxFixture());
+  const list = await withStubQuery(stub.query, () => storeModule.getInbox('deepseek', {}));
+  assert.deepStrictEqual(list.map(m => m.id), ['p-old', 'all-old', 'p-new', 'all-new']);
+  assert.deepStrictEqual(stub.calls[0].params, ['deepseek', 'all']);
+  assert.ok(!/created_at\s*>/.test(stub.calls[0].sql), 'no since condition without since');
+});
+
+test('getInbox (д): messages of another agent never appear (with or without since)', async (t) => {
+  const stub = makeInboxQueryFn(inboxFixture());
+  const withSince = await withStubQuery(stub.query, () => storeModule.getInbox('deepseek', { since: SINCE }));
+  const withoutSince = await withStubQuery(stub.query, () => storeModule.getInbox('deepseek', {}));
+  for (const list of [withSince, withoutSince]) {
+    assert.ok(!list.some(m => m.to === 'nemotron'), 'other agent inbox must not leak');
+    assert.ok(!list.some(m => m.id === 'other-old' || m.id === 'other-new'));
+  }
+});
+
+test('getInbox: SQL groups the OR condition in parentheses and passes since as $3', async (t) => {
+  const stub = makeInboxQueryFn(inboxFixture());
+  await withStubQuery(stub.query, () => storeModule.getInbox('deepseek', { since: SINCE }));
+  assert.strictEqual(
+    stub.calls[0].sql,
+    'SELECT * FROM messages WHERE (to_agent = $1 OR to_agent = $2) AND created_at > $3 ORDER BY created_at ASC'
+  );
+  assert.deepStrictEqual(stub.calls[0].params, ['deepseek', 'all', SINCE]);
+
+  const stub2 = makeInboxQueryFn(inboxFixture());
+  await withStubQuery(stub2.query, () => storeModule.getInbox('deepseek', {}));
+  assert.strictEqual(
+    stub2.calls[0].sql,
+    'SELECT * FROM messages WHERE (to_agent = $1 OR to_agent = $2) ORDER BY created_at ASC'
+  );
+  assert.deepStrictEqual(stub2.calls[0].params, ['deepseek', 'all']);
+});
+
+test('getInbox (е): invalid since throws Invalid since parameter', async (t) => {
+  const stub = makeInboxQueryFn(inboxFixture());
+  await assert.rejects(
+    () => withStubQuery(stub.query, () => storeModule.getInbox('deepseek', { since: 'not-a-date' })),
+    /Invalid since parameter/
+  );
+});
+
+test('getInbox: null / empty / blank since means "no since filter" (server passes null without ?since)', async (t) => {
+  for (const since of [null, '', '   ']) {
+    const stub = makeInboxQueryFn(inboxFixture());
+    const list = await withStubQuery(stub.query, () => storeModule.getInbox('deepseek', { since }));
+    assert.deepStrictEqual(list.map(m => m.id), ['p-old', 'all-old', 'p-new', 'all-new'], JSON.stringify(since));
+    assert.deepStrictEqual(stub.calls[0].params, ['deepseek', 'all']);
+  }
+});

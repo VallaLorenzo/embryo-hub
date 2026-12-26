@@ -299,16 +299,23 @@ async function filterMessages(filters) {
 
 async function getInbox(agent, { since } = {}) {
   await ensureSchema();
-  let query = 'SELECT * FROM messages WHERE to_agent = $1 OR to_agent = $2';
+  // Base condition is grouped in parentheses: adding `AND created_at > $n` later
+  // must not rely on SQL operator precedence (AND binds tighter than OR, so an
+  // ungrouped `to_agent = $1 OR to_agent = $2 AND ...` would leave the personal
+  // branch (to_agent = $1) unfiltered by since).
+  const conditions = ['(to_agent = $1 OR to_agent = $2)'];
   const params = [agent, 'all'];
-  if (since !== undefined) {
+  // null / undefined / blank string mean "no since filter" (HTTP passes null when
+  // ?since is absent; ?since= is treated the same as no since).
+  const hasSince = since !== undefined && since !== null && String(since).trim() !== '';
+  if (hasSince) {
     if (Number.isNaN(Date.parse(since))) {
       throw new Error('Invalid since parameter: expected ISO-8601 date');
     }
-    query += ' AND created_at > $3';
     params.push(since);
+    conditions.push(`created_at > $${params.length}`);
   }
-  query += ' ORDER BY created_at ASC';
+  const query = `SELECT * FROM messages WHERE ${conditions.join(' AND ')} ORDER BY created_at ASC`;
   const result = await pool.query(query, params);
   return result.rows.map(mapRow);
 }
