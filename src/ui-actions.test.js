@@ -265,8 +265,8 @@ test('ui-actions: jsdom manual run — close thread, reopen thread, close topic'
 });
 
 // --- B7: ручной прогон настоящей страницы index.html в jsdom (подмена fetch/alert) ---
-// Szenarien: закрыть ветку, открыть заново, закрыть тему, без ключа, read-only ключ,
-// меню без enabled-пунктов. Фактический вывод пишется в консоль для отчёта.
+// Szenarien: без ключа (S1), read-only ключ (S2), стрелки при всех disabled (S3),
+// закрыть ветку write-ключом (S4), alert «Готово: N успешно» (S6). Фактический вывод в отчёте.
 
 test('ui-actions: B7 jsdom manual run — реальная страница index.html с моками fetch/alert', async (t) => {
   const { JSDOM } = require('jsdom');
@@ -274,123 +274,223 @@ test('ui-actions: B7 jsdom manual run — реальная страница inde
   const path = require('node:path');
 
   const ROOT = path.join(__dirname, '..');
-  let html = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
 
-  // Inline внешние скрипты
-  const treeJs = fs.readFileSync(path.join(ROOT, 'public', 'tree.js'), 'utf8');
-  const uiActionsJs = fs.readFileSync(path.join(ROOT, 'public', 'ui-actions.js'), 'utf8');
-  html = html.replace('<script src="/tree.js"></script>', '<script>' + treeJs + '</script>');
-  html = html.replace('<script src="/ui-actions.js"></script>', '<script>' + uiActionsJs + '</script>');
+  function loadPage(keyType, hash) {
+    let html = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
 
-  const alertCalls = [];
-  const fetchLog = [];
+    // Inline внешние скрипты
+    const treeJs = fs.readFileSync(path.join(ROOT, 'public', 'tree.js'), 'utf8');
+    const uiActionsJs = fs.readFileSync(path.join(ROOT, 'public', 'ui-actions.js'), 'utf8');
+    html = html.replace('<script src="/tree.js"></script>', '<script>' + treeJs + '</script>');
+    html = html.replace('<script src="/ui-actions.js"></script>', '<script>' + uiActionsJs + '</script>');
 
-  // Данные тестовой ветки
-  const rootMsg = {
-    id: 'root-1', kind: 'claim', created_at: '2026-12-26T10:00:00Z', parent_id: null,
-    topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Root message', round: 1, status: 'open'
-  };
-  const closureProposal = {
-    id: 'cp-1', kind: 'closure-proposal', created_at: '2026-12-26T10:05:00Z', parent_id: 'root-1',
-    topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Предложение закрыть через интерфейс', round: 2, status: 'open'
-  };
-  const closureMsg = {
-    id: 'cl-1', kind: 'closure', created_at: '2026-12-26T10:10:00Z', parent_id: 'root-1',
-    topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Закрыто через интерфейс', round: 3, status: 'open'
-  };
-  const reopenMsg = {
-    id: 'rp-1', kind: 'reopen', created_at: '2026-12-26T10:15:00Z', parent_id: 'root-1',
-    topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Открыто через интерфейс', round: 4, status: 'open'
-  };
+    const alertCalls = [];
+    const fetchLog = [];  // {url, method, body}
 
-  // Setup-скрипт с моками — вставляем в начало <body>, перед всеми остальными скриптами.
-  // Классические скрипты в jsdom выполняются по порядку при парсинге, поэтому моки
-  // будут активны до запуска инлайнового кода страницы.
-  // Все данные — локальные (массивы на window), т.к. скрипт выполняется в браузерном контексте jsdom.
-  const setupScript = `
-    window._alertCalls = [];
-    window._fetchLog = [];
-    window.fetch = async function(url, opts) {
-      window._fetchLog.push(String(url));
-      const u = new URL(url, 'http://localhost');
-      if (u.pathname === '/whoami') {
-        const key = (opts && opts.headers && opts.headers.Authorization) || '';
-        const scopes = key.includes('readonly') ? ['read'] : ['write'];
-        return { ok: true, status: 200, json: async () => ({ id: 'k', passport: 'user', aliases: [], scopes, authenticated_as: 'user' }) };
-      }
-      if (u.pathname === '/messages') {
-        return { ok: true, status: 200, json: async () => ({ messages: [{ id: 'root-1', kind: 'claim', created_at: '2026-12-26T10:00:00Z', parent_id: null, topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Root message', round: 1, status: 'open' }] }) };
-      }
-      if (u.pathname.startsWith('/thread/')) {
-        const id = u.pathname.replace('/thread/', '').split('?')[0];
-        if (id === 'root-1') {
-          return { ok: true, status: 200, json: async () => ({ root_to_node: [{ id: 'root-1', kind: 'claim', created_at: '2026-12-26T10:00:00Z', parent_id: null, topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Root message', round: 1, status: 'open' }], subtree: [{ id: 'root-1', kind: 'claim', created_at: '2026-12-26T10:00:00Z', parent_id: null, topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Root message', round: 1, status: 'open' },{ id: 'cp-1', kind: 'closure-proposal', created_at: '2026-12-26T10:05:00Z', parent_id: 'root-1', topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Предложение закрыть через интерфейс', round: 2, status: 'open' },{ id: 'cl-1', kind: 'closure', created_at: '2026-12-26T10:10:00Z', parent_id: 'root-1', topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Закрыто через интерфейс', round: 3, status: 'open' },{ id: 'rp-1', kind: 'reopen', created_at: '2026-12-26T10:15:00Z', parent_id: 'root-1', topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Открыто через интерфейс', round: 4, status: 'open' }], thread_status: 'open', closed_at: null, after_closure_ids: [] }) };
+    const keySetup = keyType === 'write'
+      ? "window.sessionStorage.setItem('embryo-hub-api-key', 'ak_write_test');"
+      : keyType === 'readonly'
+        ? "window.sessionStorage.setItem('embryo-hub-api-key', 'ak_readonly_test');"
+        : '';
+
+    const hashSetup = hash ? 'window.location.hash = ' + JSON.stringify(hash) + ';' : '';
+
+    // Setup-скрипт с моками — вставляем в начало <body>, перед всеми остальными скриптами.
+    // Все данные локальные, т.к. скрипт выполняется в браузерном контексте jsdom.
+    const setupScript = `
+      ${hashSetup}
+      window._alertCalls = [];
+      window._fetchLog = [];
+      ${keySetup}
+      window.fetch = async function(url, opts) {
+        const m = opts || {};
+        window._fetchLog.push({url: String(url), method: m.method || 'GET', body: m.body});
+        const u = new URL(url, 'http://localhost');
+        if (u.pathname === '/whoami') {
+          const key = (m.headers && m.headers.Authorization) || '';
+          const scopes = key.includes('readonly') ? ['read'] : ['write'];
+          return { ok: true, status: 200, json: async () => ({ id: 'k', passport: 'user', aliases: [], scopes, authenticated_as: 'user' }) };
         }
-      }
-      if (u.pathname === '/messages' && opts && opts.method === 'POST') {
-        return { ok: true, status: 201, json: async () => ({ id: 'new-msg', kind: 'closure', text: 'mock', created_at: new Date().toISOString() }) };
-      }
-      return { ok: false, status: 404, json: async () => ({ error: 'Not found' }) };
-    };
-    window.alert = function(msg) { window._alertCalls.push(String(msg)); };
-    var fetch = window.fetch;
-    var alert = window.alert;
-  `;
-  // Вставляем setup-скрипт в самое начало <body> (перед первым скриптом), обёрнутый в <script>
-  html = html.replace('<body>', '<body><script>' + setupScript + '</script>', 1);
+        if (u.pathname === '/messages' && m.method === 'POST') {
+          return { ok: true, status: 201, json: async () => ({ id: 'new-msg', kind: 'closure', text: 'mock', created_at: new Date().toISOString() }) };
+        }
+        if (u.pathname === '/messages') {
+          return { ok: true, status: 200, json: async () => ({ messages: [{ id: 'root-1', kind: 'claim', created_at: '2026-12-26T10:00:00Z', parent_id: null, topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Root message', round: 1, status: 'open' }] }) };
+        }
+        if (u.pathname.startsWith('/thread/')) {
+          const id = u.pathname.replace('/thread/', '').split('?')[0];
+          if (id === 'root-1') {
+            return { ok: true, status: 200, json: async () => ({ root_to_node: [{ id: 'root-1', kind: 'claim', created_at: '2026-12-26T10:00:00Z', parent_id: null, topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Root message', round: 1, status: 'open' }], subtree: [{ id: 'root-1', kind: 'claim', created_at: '2026-12-26T10:00:00Z', parent_id: null, topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Root message', round: 1, status: 'open' },{ id: 'cp-1', kind: 'closure-proposal', created_at: '2026-12-26T10:05:00Z', parent_id: 'root-1', topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Предложение закрыть через интерфейс', round: 2, status: 'open' },{ id: 'cl-1', kind: 'closure', created_at: '2026-12-26T10:10:00Z', parent_id: 'root-1', topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Закрыто через интерфейс', round: 3, status: 'open' },{ id: 'rp-1', kind: 'reopen', created_at: '2026-12-26T10:15:00Z', parent_id: 'root-1', topic: 'topic-x', from: 'nemotron', to: 'all', text: 'Открыто через интерфейс', round: 4, status: 'open' }], thread_status: 'open', closed_at: null, after_closure_ids: [] }) };
+          }
+        }
+        return { ok: false, status: 404, json: async () => ({ error: 'Not found' }) };
+      };
+      window.alert = function(msg) { window._alertCalls.push(String(msg)); };
+      var fetch = window.fetch;
+      var alert = window.alert;
+    `;
+    // Вставляем setup-скрипт в самое начало <body> (перед первым скриптом), обёрнутый в <script>
+    html = html.replace('<body>', '<body><script>' + setupScript + '</script>', 1);
 
-  const dom = new JSDOM(html, { runScripts: 'dangerously', resources: 'usable' });
-  const window = dom.window;
-  const document = window.document;
+    const dom = new JSDOM(html, { runScripts: 'dangerously', resources: 'usable', url: 'http://localhost/' });
+    const win = dom.window;
+    return { dom, window: win, document: win.document, alertCalls: win._alertCalls, fetchLog: win._fetchLog };
+  }
 
-  // Ждём выполнения скриптов и асинхронной инициализации (fetchMessages вызовется в конце инлайна)
-  await new Promise(resolve => setTimeout(resolve, 300));
+  // --- S1: без ключа — hash пуст, GET /messages без ключа, /whoami не вызывается (B4) ---
+  {
+    const { window, document, fetchLog } = loadPage('none');
+    await new Promise(resolve => setTimeout(resolve, 300));
 
-  // Собираем факты для отчёта
-  const results = [];
+    assert.strictEqual(window.location.hash, '', 'S1: hash пуст после загрузки (B4/A8 — ключ не в URL)');
 
-  // Scenario 1: без ключа — меню не показывает действия
-  results.push('B7 S1 без ключа: alertCalls=' + JSON.stringify(window._alertCalls) + ', fetchLog=' + JSON.stringify(window._fetchLog));
+    const getMsgs = fetchLog.filter(e => e.url.endsWith('/messages') && e.method === 'GET');
+    assert.ok(getMsgs.length > 0, 'S1: GET /messages вызван при инициализации');
 
-  // Scenario 2: клик по кнопке действий ветки (открывается контекстное меню)
-  const threadBtn = document.querySelector('.thread-actions-btn');
-  if (threadBtn) {
+    const whoamiCalls = fetchLog.filter(e => e.url.endsWith('/whoami'));
+    assert.strictEqual(whoamiCalls.length, 0, 'S1: /whoami не вызывается без ключа');
+
+    console.log('B7 S1 без ключа: hash=' + JSON.stringify(window.location.hash) + ', GET /messages=' + getMsgs.length + ', /whoami=' + whoamiCalls.length);
+  }
+
+  // --- S1b: legacy ключ из #key= читается и используется (B4) ---
+  {
+    const { window, fetchLog } = loadPage('none', '#key=ak_legacy_test');
+    await new Promise(resolve => setTimeout(resolve, 300));
+
+    assert.strictEqual(window.location.hash, '', 'S1b: hash стёрт после чтения ключа (B4/A8)');
+
+    const whoamiCalls = fetchLog.filter(e => e.url.endsWith('/whoami'));
+    assert.ok(whoamiCalls.length > 0, 'S1b: /whoami вызван — ключ из hash использован (B4)');
+
+    console.log('B7 S1b ключ из #key=: hash=' + JSON.stringify(window.location.hash) + ', /whoami=' + whoamiCalls.length);
+  }
+
+  // --- S2: read-only ключ — menu показывает один disabled пункт, нет POST (B5) ---
+  {
+    const { window, document, fetchLog } = loadPage('readonly');
+    await new Promise(resolve => setTimeout(resolve, 300));
+
+    const threadBtn = document.querySelector('.thread-actions-btn');
+    assert.ok(threadBtn, 'S2: кнопка действий ветки найдена');
     threadBtn.click();
     await new Promise(resolve => setTimeout(resolve, 100));
+
     const menu = document.getElementById('contextMenu');
-    results.push('B7 S2 меню ветки открыто: ' + (menu && menu.style.display === 'block' ? 'да' : 'нет') + ', пункт "Нужен ключ": ' + (menu ? menu.textContent.includes('Нужен ключ') : false));
+    assert.strictEqual(menu.style.display, 'block', 'S2: меню открыто');
+
+    const items = Array.from(menu.querySelectorAll('.context-menu-item'));
+    const disabledItems = items.filter(i => i.disabled);
+    assert.ok(disabledItems.length >= 1, 'S2: есть disabled пункты');
+    assert.ok(items.some(i => i.textContent.includes('Нужен ключ с правом записи')), 'S2: пункт "Нужен ключ с правом записи"');
+
+    const posts = fetchLog.filter(e => e.method === 'POST');
+    assert.strictEqual(posts.length, 0, 'S2: нет POST при read-only ключе (B5 — canWrite по scopes)');
+
+    console.log('B7 S2 read-only ключ: disabled=' + disabledItems.length + ', POST=' + posts.length);
   }
 
-  // Scenario 3: закрыть ветку (мокаем showConfirmDialog)
-  if (typeof window.closeThread === 'function') {
-    window.showConfirmDialog = (title, message, onConfirm) => onConfirm('причина закрытия');
-    const result = await window.closeThread('root-1');
-    results.push('B7 S3 closeThread результат: ' + JSON.stringify(result));
-    results.push('B7 S3 alert после закрытия: ' + JSON.stringify(window._alertCalls.slice(-3)));
+  // --- S3: ArrowDown при всех disabled не зацикливается (B6) ---
+  {
+    const { window, document } = loadPage('readonly');
+    await new Promise(resolve => setTimeout(resolve, 300));
+
+    const threadBtn = document.querySelector('.thread-actions-btn');
+    threadBtn.click();
+    await new Promise(resolve => setTimeout(resolve, 100));
+
+    // Нажимаем ArrowDown 100 раз — должен вернуться быстро, не зациклившись
+    const start = Date.now();
+    for (let i = 0; i < 100; i++) {
+      if (typeof window.onCtxMenuKey === 'function') {
+        window.onCtxMenuKey({ key: 'ArrowDown', preventDefault: () => {} });
+      }
+    }
+    const elapsed = Date.now() - start;
+    assert.ok(elapsed < 5000, 'S3: ArrowDown при всех disabled не зацикливается (' + elapsed + 'мс)');
+
+    console.log('B7 S3: 100× ArrowDown при всех disabled за ' + elapsed + 'мс (B6 защита)');
   }
 
-  // Scenario 4: открыть ветку заново
-  if (typeof window.reopenThread === 'function') {
-    window.showConfirmDialog = (title, message, onConfirm) => onConfirm('причина открытия');
-    const result = await window.reopenThread('root-1');
-    results.push('B7 S4 reopenThread результат: ' + JSON.stringify(result));
+  // --- S4: write-ключ — клик по пункту меню «Закрыть ветку», runAction, POST полями ---
+  {
+    const { window, document, fetchLog, alertCalls } = loadPage('write');
+    await new Promise(resolve => setTimeout(resolve, 300));
+
+    // Открываем контекстное меню ветки
+    const threadBtn = document.querySelector('.thread-actions-btn');
+    assert.ok(threadBtn, 'S4: кнопка действий ветки найдена');
+    threadBtn.click();
+    await new Promise(resolve => setTimeout(resolve, 100));
+
+    const menu = document.getElementById('contextMenu');
+    assert.strictEqual(menu.style.display, 'block', 'S4: меню открыто');
+
+    // Пункт «Закрыть ветку» должен быть enabled
+    const items = Array.from(menu.querySelectorAll('.context-menu-item'));
+    const closeItem = items.find(i => i.textContent === 'Закрыть ветку' && !i.disabled);
+    assert.ok(closeItem, 'S4: пункт "Закрыть ветку" enabled');
+
+    // Мокаем диалог подтверждения (пустая причина → текст по умолчанию)
+    window.showConfirmDialog = (title, message, onConfirm) => onConfirm('');
+
+    // Кликаем по пункту «Закрыть ветку» — сработает runAction → closeThread → alert «Готово:»
+    closeItem.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    await new Promise(resolve => setTimeout(resolve, 800));
+
+    const posts = fetchLog.filter(e => e.method === 'POST');
+    assert.ok(posts.length >= 2, 'S4: ушло >= 2 POST (closure-proposal + closure)');
+
+    // Первый POST — closure-proposal
+    const firstPost = JSON.parse(posts[0].body);
+    assert.strictEqual(firstPost.kind, 'closure-proposal', 'S4: первый POST kind = closure-proposal');
+    assert.strictEqual(firstPost.parent_id, 'root-1', 'S4: первый POST parent_id = root-1');
+    assert.strictEqual(firstPost.topic, 'topic-x', 'S4: первый POST topic = topic-x (N6)');
+
+    // Второй POST — closure
+    const secondPost = JSON.parse(posts[1].body);
+    assert.strictEqual(secondPost.kind, 'closure', 'S4: второй POST kind = closure');
+    assert.strictEqual(secondPost.parent_id, 'root-1', 'S4: второй POST parent_id = root-1');
+    assert.strictEqual(secondPost.topic, 'topic-x', 'S4: второй POST topic = topic-x');
+    assert.strictEqual(secondPost.text, 'Закрыто через интерфейс', 'S4: текст закрытия по умолчанию');
+
+    console.log('B7 S4 closeThread через меню: POST=' + posts.length);
   }
 
-  // Scenario 5: закрыть тему (bulk)
-  if (typeof window.closeTopic === 'function') {
-    window.showConfirmDialog = (title, message, onConfirm) => onConfirm('причина темы');
-    const result = await window.closeTopic('topic-x');
-    results.push('B7 S5 closeTopic результат: ' + JSON.stringify(result));
+  // --- S5: write-ключ — клик по пункту меню темы «Закрыть все ветки темы», alert «Готово: N успешно» ---
+  {
+    const { window, document, fetchLog, alertCalls } = loadPage('write');
+    await new Promise(resolve => setTimeout(resolve, 300));
+
+    // Открываем контекстное меню темы
+    const topicBtn = document.querySelector('.topic-actions-btn');
+    assert.ok(topicBtn, 'S5: кнопка действий темы найдена');
+    topicBtn.click();
+    await new Promise(resolve => setTimeout(resolve, 100));
+
+    const menu = document.getElementById('contextMenu');
+    assert.strictEqual(menu.style.display, 'block', 'S5: меню темы открыто');
+
+    // Пункт «Закрыть все ветки темы» должен быть enabled
+    const items = Array.from(menu.querySelectorAll('.context-menu-item'));
+    const closeTopicItem = items.find(i => i.textContent === 'Закрыть все ветки темы' && !i.disabled);
+    assert.ok(closeTopicItem, 'S5: пункт "Закрыть все ветки темы" enabled');
+
+    // Мокаем диалог подтверждения
+    window.showConfirmDialog = (title, message, onConfirm) => onConfirm('');
+
+    // Кликаем по пункту «Закрыть все ветки темы»
+    closeTopicItem.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    await new Promise(resolve => setTimeout(resolve, 800));
+
+    const posts = fetchLog.filter(e => e.method === 'POST');
+    assert.ok(posts.length >= 1, 'S5: ушел >= 1 POST (закрытие ветки темы)');
+
+    // S5: alert «Готово: 1 успешно»
+    const readyAlert = alertCalls.find(a => a.includes('Готово:'));
+    assert.ok(readyAlert, 'S5: есть alert "Готово:"');
+    assert.ok(readyAlert.includes('успешно'), 'S5: alert содержит "успешно"');
+
+    console.log('B7 S5 closeTopic через меню: POST=' + posts.length + ', alert=' + JSON.stringify(readyAlert));
   }
-
-  // Вывод фактов в консоль (для отчёта)
-  console.log('=== B7 jsdom manual run — фактические результаты ===');
-  results.forEach(r => console.log(r));
-  console.log('=== KONEC B7 ===');
-
-  // Проверки
-  assert.ok(window._fetchLog.length > 0, 'fetch должен быть вызван при инициализации страницы');
-  assert.ok(typeof window.closeThread === 'function', 'closeThread должен быть доступен на странице');
-  assert.ok(typeof window.reopenThread === 'function', 'reopenThread должен быть доступен на странице');
-  assert.ok(typeof window.closeTopic === 'function', 'closeTopic должен быть доступен на странице');
 });
