@@ -705,8 +705,7 @@
         list.innerHTML = '<li class="empty-state">Нет тем</li>';
         return;
       }
-      // N7: один byId-Map на вызов (не O(roots*n^2))
-      const byId = new Map(allMessages.map(m => [m.id, m]));
+      // N7: подсчёт статусов за один проход по корням темы
       list.innerHTML = topics.map(topic => {
         const roots = allMessages.filter(m => !m.parent_id && m.topic === topic);
         let openCount = 0, closedCount = 0, pendingCount = 0;
@@ -1115,7 +1114,13 @@ function openContextMenu(type, id, anchor, x, y) {
     return;
   }
 
-  contextActions.forEach(action => {
+  // N14: показывать в меню только действия своего уровня (thread/topic)
+  const actionsForType = contextActions.filter(action => {
+    const isThreadAction = action.id.endsWith('Thread');
+    const isTopicAction = action.id.endsWith('Topic');
+    return (type === 'thread' && isThreadAction) || (type === 'topic' && isTopicAction);
+  });
+  actionsForType.forEach(action => {
     const available = action.isAvailable({ type, id });
     const item = document.createElement('button');
     item.type = 'button';
@@ -1133,7 +1138,7 @@ function openContextMenu(type, id, anchor, x, y) {
     ctxMenu.items.push(item);
   });
 
-  const anyAvailable = contextActions.some(a => a.isAvailable({ type, id }));
+  const anyAvailable = actionsForType.some(a => a.isAvailable({ type, id }));
   if (!anyAvailable) {
     const item = document.createElement('button');
     item.type = 'button';
@@ -1157,7 +1162,10 @@ function openContextMenu(type, id, anchor, x, y) {
 
 function onCtxMenuKey(e) {
   if (!ctxMenu.visible) return;
+  // Если нет ни одного enabled-пункта, стрелки игнорируются (B6)
+  const hasEnabled = ctxMenu.items.some(i => !i.disabled);
   if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+    if (!hasEnabled) return;
     e.preventDefault();
     if (ctxMenu.selected >= 0) ctxMenu.items[ctxMenu.selected].classList.remove('focused');
     if (e.key === 'ArrowUp') {
