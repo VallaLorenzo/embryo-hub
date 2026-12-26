@@ -299,7 +299,7 @@ async function filterMessages(filters) {
 
 async function getInbox(agent, { since } = {}) {
   await ensureSchema();
-  let query = 'SELECT * FROM messages WHERE to_agent = $1 OR to_agent = $2';
+  let query = 'SELECT * FROM messages WHERE (to_agent = $1 OR to_agent = $2)';
   const params = [agent, 'all'];
   if (since !== undefined) {
     if (Number.isNaN(Date.parse(since))) {

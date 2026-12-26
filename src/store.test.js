@@ -24,15 +24,21 @@ function makeQueryFn(messages) {
     if (s.startsWith('SELECT * FROM messages ORDER BY created_at ASC')) {
       return { rows: [...rows].sort((a, b) => new Date(a.created_at) - new Date(b.created_at)) };
     }
+    // getInbox: SELECT * FROM messages WHERE (to_agent = $1 OR to_agent = $2) AND created_at > $3 ...
+    if (s.startsWith('SELECT * FROM messages WHERE')) {
+      const agent = params[0];
+      let filtered = rows.filter(r => r.to_agent === agent || r.to_agent === 'all');
+      if (params.length >= 3 && params[2] !== undefined) {
+        const sinceMs = new Date(params[2]).getTime();
+        filtered = filtered.filter(r => new Date(r.created_at).getTime() > sinceMs);
+      }
+      return { rows: [...filtered].sort((a, b) => new Date(a.created_at) - new Date(b.created_at)) };
+    }
     if (s.startsWith('SELECT * FROM messages')) {
       return { rows: [...rows].sort((a, b) => new Date(a.created_at) - new Date(b.created_at)) };
     }
     if (s.startsWith('SELECT COUNT(*)')) {
       return { rows: [{ total: String(rows.length), last_event_at: rows.length > 0 ? rows[rows.length - 1].created_at : null }] };
-    }
-    if (s.startsWith('SELECT * FROM messages WHERE to_agent')) {
-      const agent = params[0];
-      return { rows: rows.filter(r => r.to_agent === agent || r.to_agent === 'all').sort((a, b) => new Date(a.created_at) - new Date(b.created_at)) };
     }
     return { rows: [] };
   };
@@ -251,4 +257,44 @@ test('getThread: cycle in data does not hang (visited guard)', async (t) => {
   const cyc = await withStubQuery(makeQueryFn(messages), () => storeModule.getThread('cycA', { includeSubtree: true }));
   assert.ok(cyc);
   assert.deepStrictEqual(cyc.subtree.map(m => m.id), ['cycB']);
+});
+
+// --- getInbox since tests (scoping fix: (to_agent=$1 OR to_agent=$2) AND created_at>$3) ---
+
+test('getInbox without since returns all messages for agent and all', async (t) => {
+  const messages = [
+    msg('m1', 'claim', new Date('2026-12-20T10:00:00Z'), null, 'nemotron', 'all', 'public', 'open'),
+    msg('m2', 'claim', new Date('2026-12-20T10:05:00Z'), null, 'claude', 'nemotron', 'personal', 'open')
+  ];
+  const result = await withStubQuery(makeQueryFn(messages), () => storeModule.getInbox('nemotron', {}));
+  assert.strictEqual(result.length, 2);
+});
+
+test('getInbox with since returns only messages after since for both personal and all', async (t) => {
+  const messages = [
+    msg('m1', 'claim', new Date('2026-12-20T10:00:00Z'), null, 'nemotron', 'all', 'old public', 'open'),
+    msg('m2', 'claim', new Date('2026-12-20T10:05:00Z'), null, 'claude', 'nemotron', 'old personal', 'open'),
+    msg('m3', 'claim', new Date('2026-12-20T10:10:00Z'), null, 'nemotron', 'all', 'new public', 'open'),
+    msg('m4', 'claim', new Date('2026-12-20T10:15:00Z'), null, 'claude', 'nemotron', 'new personal', 'open')
+  ];
+  const result = await withStubQuery(makeQueryFn(messages), () => storeModule.getInbox('nemotron', { since: '2026-12-20T10:08:00Z' }));
+  assert.strictEqual(result.length, 2);
+  assert.deepStrictEqual(result.map(m => m.id).sort(), ['m3', 'm4']);
+});
+
+test('getInbox with since excludes personal message older than since (scoping fix)', async (t) => {
+  const messages = [
+    msg('m1', 'claim', new Date('2026-12-20T10:00:00Z'), null, 'claude', 'nemotron', 'old personal', 'open'),
+    msg('m2', 'claim', new Date('2026-12-20T10:10:00Z'), null, 'claude', 'nemotron', 'new personal', 'open')
+  ];
+  const result = await withStubQuery(makeQueryFn(messages), () => storeModule.getInbox('nemotron', { since: '2026-12-20T10:05:00Z' }));
+  assert.strictEqual(result.length, 1);
+  assert.strictEqual(result[0].id, 'm2');
+});
+
+test('getInbox with invalid since throws 400', async (t) => {
+  await assert.rejects(
+    () => storeModule.getInbox('nemotron', { since: 'not-a-date' }),
+    /Invalid since parameter/
+  );
 });
