@@ -1,0 +1,33 @@
+name: Copilot-GitHub Bridge
+
+on:
+  issue_comment:
+    types: [created]
+
+jobs:
+  bridge:
+    if: |
+      github.event.issue.number == 1 &&
+      !github.event.pull_request &&
+      github.event.comment.user.login == 'VallaLorenzo'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event.comment.id }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run copilot bridge
+        run: node scripts/copilot-bridge.js
+        env:
+          HUB_URL: https://embryo-hub.onrender.com
+          HUB_COPILOT_KEY: ${{ secrets.HUB_COPILOT_KEY }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
