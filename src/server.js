@@ -10,6 +10,7 @@ const store = require('./store-supabase');
 const { createMcpHandler } = require('./mcp');
 const { createInviteToken, verifyInviteToken, PASSPORT_SLUG_RE } = require('./invite');
 const { computeThreadStatus } = require('./thread-status.js');
+const { validateHideUnhideWithStore } = require('./hide-validation');
 const auth = require('./auth');
 const handleMcp = createMcpHandler({ store, readBody, sendJson });
 
@@ -734,6 +735,8 @@ const server = http.createServer(async (req, res) => {
       }
       payload.meta.authenticated_as = isLegacy ? 'legacy-shared-key' : principal.passport;
       payload.meta.auth_key_id = principal.keyId;
+      // ui-3: серверная валидация hide/unhide (target_id, корень, parent_id, привилегированный корень)
+      await validateHideUnhideWithStore(payload, store);
       const saved = await store.appendMessage(payload);
       return sendJson(res, 201, saved);
     }

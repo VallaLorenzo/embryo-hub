@@ -23,6 +23,12 @@
     'invite-issued', 'invite-redeemed', 'onboarding-request', 'onboarding-approved'
   ]);
 
+  // ui-3: виды-события скрытия ветки и корни, которые скрывать нельзя
+  const HIDE_KINDS = new Set(['hide', 'unhide']);
+  const PRIVILEGED_ROOT_KINDS = new Set([
+    'canon-accepted', 'passport-register', 'handoff-accept', 'key-issued', 'key-revoked'
+  ]);
+
   // Корень ветки для сообщения (устойчиво к циклам и сиротам)
   function rootIdOf(msg, byId) {
     let cur = msg;
@@ -44,6 +50,8 @@
     let closedReached = false;
     for (const msg of msgs) {
       const kind = msg.kind;
+      // ui-3: hide/unhide — только видимость ветки, на статус закрытия не влияют
+      if (kind === 'hide' || kind === 'unhide') continue;
       if (kind === 'closure-proposal' && status === STATUS_OPEN) {
         status = STATUS_CLOSURE_PENDING;
       } else if (kind === 'closure' && status === STATUS_CLOSURE_PENDING) {
@@ -69,6 +77,20 @@ function threadStatusOf(messages, rootId) {
   return computeThreadStatus(branch).thread_status;
 }
 
+  // ui-3: скрыта ли ветка — последнее по created_at событие hide/unhide с meta.target_id = корень
+  function isHidden(messages, rootId) {
+    const events = (Array.isArray(messages) ? messages : [])
+      .filter(m => m && (m.kind === 'hide' || m.kind === 'unhide') && m.meta && m.meta.target_id === rootId)
+      .slice()
+      .sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+    if (events.length === 0) return false;
+    return events[events.length - 1].kind === 'hide';
+  }
+
+  function isPrivilegedRootKind(kind) {
+    return PRIVILEGED_ROOT_KINDS.has(kind);
+  }
+
   // Корневые сообщения (ветки) по теме
   function getRootsByTopic(messages, topic) {
     return messages.filter(m => !m.parent_id && m.topic === topic);
@@ -77,6 +99,8 @@ function threadStatusOf(messages, rootId) {
   // Доступные действия для ветки (чистая функция)
   function availableActionsForThread(messages, rootId, hasWrite) {
     const actions = [];
+    const root = Array.isArray(messages) ? messages.find(m => m && m.id === rootId && !m.parent_id) : null;
+    if (!root) return actions;
     const status = threadStatusOf(messages, rootId);
     if (hasWrite) {
       if (status === STATUS_OPEN || status === STATUS_CLOSURE_PENDING) {
@@ -84,6 +108,14 @@ function threadStatusOf(messages, rootId) {
       }
       if (status === STATUS_CLOSED || status === STATUS_CLOSED_DISPUTED) {
         actions.push({ id: 'reopenThread', label: 'Открыть ветку заново', status });
+      }
+      // ui-3: скрытие/возврат; привилегированные корни не скрываются (пункт не показывается)
+      if (!isPrivilegedRootKind(root.kind)) {
+        if (isHidden(messages, rootId)) {
+          actions.push({ id: 'unhideThread', label: 'Вернуть из скрытых', status });
+        } else {
+          actions.push({ id: 'hideThread', label: 'Скрыть ветку', status });
+        }
       }
     }
     return actions;
@@ -101,6 +133,16 @@ function threadStatusOf(messages, rootId) {
         return s === STATUS_CLOSED || s === STATUS_CLOSED_DISPUTED;
       });
       if (hasClosed) actions.push({ id: 'reopenTopic', label: 'Открыть все закрытые ветки темы' });
+      // ui-3: массовое скрытие закрытых и возврат скрытых веток темы
+      const hasClosedToHide = roots.some(r => {
+        if (isPrivilegedRootKind(r.kind)) return false;
+        if (isHidden(messages, r.id)) return false;
+        const s = threadStatusOf(messages, r.id);
+        return s === STATUS_CLOSED || s === STATUS_CLOSED_DISPUTED;
+      });
+      if (hasClosedToHide) actions.push({ id: 'hideClosedTopic', label: 'Скрыть все закрытые ветки темы' });
+      const hasHiddenToUnhide = roots.some(r => !isPrivilegedRootKind(r.kind) && isHidden(messages, r.id));
+      if (hasHiddenToUnhide) actions.push({ id: 'unhideTopic', label: 'Вернуть все скрытые ветки темы' });
     }
     return actions;
   }
@@ -122,20 +164,35 @@ function threadStatusOf(messages, rootId) {
     return reason ? reason : 'Открыто через интерфейс';
   }
 
+  // ui-3: тексты по умолчанию для скрытия/возврата из скрытых
+  function defaultHideText(reason) {
+    return reason ? reason : 'Скрыто через интерфейс';
+  }
+
+  function defaultUnhideText(reason) {
+    return reason ? reason : 'Возвращено из скрытых через интерфейс';
+  }
+
   return {
     STATUS_OPEN,
     STATUS_CLOSURE_PENDING,
     STATUS_CLOSED,
     STATUS_CLOSED_DISPUTED,
     FORBIDDEN_KINDS,
+    HIDE_KINDS,
+    PRIVILEGED_ROOT_KINDS,
     rootIdOf,
     computeThreadStatus,
     threadStatusOf,
+    isHidden,
+    isPrivilegedRootKind,
     getRootsByTopic,
     availableActionsForThread,
     availableActionsForTopic,
     closeStepsForStatus,
     defaultCloseText,
-    defaultReopenText
+    defaultReopenText,
+    defaultHideText,
+    defaultUnhideText
   };
 }));

@@ -13,6 +13,7 @@ const SUPPORTED_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
 const auth = require('./auth');
+const { validateHideUnhideWithStore } = require('./hide-validation');
 
 function createMcpHandler({ store, readBody, sendJson }) {
   const tools = [
@@ -73,10 +74,10 @@ function createMcpHandler({ store, readBody, sendJson }) {
               round: { type: 'integer', default: 1 },
               from: { type: 'string' },
               to: { type: 'string', default: 'all' },
-              kind: { type: 'string', default: 'claim', description: 'Message kind: prompt | claim | critique | dm | synthesis | closure-proposal | closure | reopen' },
+              kind: { type: 'string', default: 'claim', description: 'Message kind: prompt | claim | critique | dm | synthesis | closure-proposal | closure | reopen | hide | unhide' },
               status: { type: 'string', default: 'open' },
               text: { type: 'string', description: 'Message text (required)' },
-              meta: { type: 'object', description: 'Optional metadata (e.g. grace_until, quorum_min)' }
+              meta: { type: 'object', description: 'Optional metadata (e.g. grace_until, quorum_min; target_id required for hide/unhide)' }
             },
             required: ['text']
           }
@@ -168,6 +169,7 @@ function createMcpHandler({ store, readBody, sendJson }) {
           if (required && !auth.hasScope(principal, required)) {
             throw new Error(`Forbidden: kind "${payload.kind}" requires scope "${required}"`);
           }
+          await validateHideUnhideWithStore(payload, store);
           return await store.appendMessage(payload);
         }
         // Shared /mcp without principal: from is required (client-supplied)
@@ -183,6 +185,7 @@ function createMcpHandler({ store, readBody, sendJson }) {
         if (required && !auth.hasScope({ scopes: ['read', 'write', 'close:threads', 'admin:coordinator', 'write:digest'] }, required)) {
           throw new Error(`Forbidden: kind "${args.message.kind}" requires scope "${required}"`);
         }
+        await validateHideUnhideWithStore(args.message, store);
         return await store.appendMessage(args.message);
       }
       case 'hub_get_digests': {
