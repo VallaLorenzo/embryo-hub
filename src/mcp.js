@@ -188,9 +188,6 @@ function createMcpHandler({ store, readBody, sendJson }) {
         if (required && !auth.hasScope({ scopes: ['read', 'write', 'close:threads', 'admin:coordinator', 'write:digest'] }, required)) {
           throw new Error(`Forbidden: kind "${args.message.kind}" requires scope "${required}"`);
         }
-        if (!auth.checkAllowedKind({ scopes: ['read', 'write', 'close:threads', 'admin:coordinator', 'write:digest'] }, args.message.kind)) {
-          throw new Error(`Forbidden: kind "${args.message.kind}" not allowed for this key`);
-        }
         await validateHideUnhideWithStore(args.message, store);
         return await store.appendMessage(args.message);
       }

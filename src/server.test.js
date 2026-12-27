@@ -835,3 +835,88 @@ test('allowed_kinds: allowed_kinds not an array of strings => write forbidden', 
     } finally { await s.stop(); }
   }
 });
+
+// --- allowed_kinds: empty kind => claim ---
+
+test('allowed_kinds: missing kind counts as claim (REST)', async () => {
+  const keys = JSON.stringify([
+    { id: 'ak_empty', passport: 'empty', aliases: [], key: 'ak_ak_empty.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', scopes: ['read', 'write'], allowed_kinds: ['claim', 'critique'], expires_at: null }
+  ]);
+  const s = await startServer({ AUTH_KEYS: keys, HUB_API_KEY: 'legacy-secret' });
+  try {
+    const auth = 'Bearer ak_ak_empty.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+    // no kind at all => treated as claim => allowed
+    const m1 = { id: 'empty-1', topic: 't', text: 'no kind' };
+    const r1 = await call(s, 'POST', '/messages', { auth, body: m1 });
+    assert.strictEqual(r1.status, 201, 'missing kind => 201: ' + r1.text);
+    assert.strictEqual(r1.json.kind, 'claim', 'missing kind stored as claim');
+
+    // kind "" => treated as claim => allowed
+    const m2 = { id: 'empty-2', kind: '', topic: 't', text: 'empty kind' };
+    const r2 = await call(s, 'POST', '/messages', { auth, body: m2 });
+    assert.strictEqual(r2.status, 201, 'empty kind => 201: ' + r2.text);
+    assert.strictEqual(r2.json.kind, 'claim', 'empty kind stored as claim');
+
+    // kind null => treated as claim => allowed
+    const m3 = { id: 'empty-3', kind: null, topic: 't', text: 'null kind' };
+    const r3 = await call(s, 'POST', '/messages', { auth, body: m3 });
+    assert.strictEqual(r3.status, 201, 'null kind => 201: ' + r3.text);
+    assert.strictEqual(r3.json.kind, 'claim', 'null kind stored as claim');
+
+    // but with allowed_kinds [critique] only, missing kind => 403 (claim not in list)
+    const keys2 = JSON.stringify([
+      { id: 'ak_crit_only', passport: 'critonly', aliases: [], key: 'ak_ak_crit_only.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', scopes: ['read', 'write'], allowed_kinds: ['critique'], expires_at: null }
+    ]);
+    const s2 = await startServer({ AUTH_KEYS: keys2, HUB_API_KEY: 'legacy-secret' });
+    try {
+      const auth2 = 'Bearer ak_ak_crit_only.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+      const r4 = await call(s2, 'POST', '/messages', { auth: auth2, body: { id: 'crit-1', topic: 't', text: 'no kind' } });
+      assert.strictEqual(r4.status, 403, 'missing kind with allowed_kinds [critique] => 403: ' + r4.text);
+    } finally { await s2.stop(); }
+  } finally { await s.stop(); }
+});
+
+test('allowed_kinds: missing kind counts as claim (MCP)', async () => {
+  const keys = JSON.stringify([
+    { id: 'ak_empty2', passport: 'empty2', aliases: [], key: 'ak_ak_empty2.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', scopes: ['read', 'write'], allowed_kinds: ['claim', 'critique'], expires_at: null }
+  ]);
+  const s = await startServer({ AUTH_KEYS: keys, HUB_API_KEY: 'legacy-secret' });
+  try {
+    const auth = 'Bearer ak_ak_empty2.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+    // root
+    const root = await call(s, 'POST', '/messages', { auth, body: msg({ id: 'empty-root', kind: 'claim', topic: 't-ak2', text: 'root' }) });
+    assert.strictEqual(root.status, 201, root.text);
+
+    // no kind via MCP => treated as claim => allowed
+    const r1 = await mcpPost(s, '/mcp/empty2', auth, { id: 'empty-mcp-1', parent_id: 'empty-root', topic: 't-ak2', text: 'no kind via mcp' });
+    assert.ok(!/isError":\s*true/.test(r1.text), 'missing kind via MCP should pass: ' + r1.text);
+    const saved1 = JSON.parse(JSON.parse(r1.text).result.content[0].text);
+    assert.strictEqual(saved1.kind, 'claim', 'missing kind via MCP stored as claim');
+
+    // kind "" via MCP => treated as claim => allowed
+    const r2 = await mcpPost(s, '/mcp/empty2', auth, { id: 'empty-mcp-2', kind: '', parent_id: 'empty-root', topic: 't-ak2', text: 'empty kind via mcp' });
+    assert.ok(!/isError":\s*true/.test(r2.text), 'empty kind via MCP should pass: ' + r2.text);
+    const saved2 = JSON.parse(JSON.parse(r2.text).result.content[0].text);
+    assert.strictEqual(saved2.kind, 'claim', 'empty kind via MCP stored as claim');
+
+    // kind null via MCP => treated as claim => allowed
+    const r3 = await mcpPost(s, '/mcp/empty2', auth, { id: 'empty-mcp-3', kind: null, parent_id: 'empty-root', topic: 't-ak2', text: 'null kind via mcp' });
+    assert.ok(!/isError":\s*true/.test(r3.text), 'null kind via MCP should pass: ' + r3.text);
+    const saved3 = JSON.parse(JSON.parse(r3.text).result.content[0].text);
+    assert.strictEqual(saved3.kind, 'claim', 'null kind via MCP stored as claim');
+
+    // with allowed_kinds [critique] only, missing kind via MCP => 403
+    const keys2 = JSON.stringify([
+      { id: 'ak_crit_only2', passport: 'critonly2', aliases: [], key: 'ak_ak_crit_only2.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', scopes: ['read', 'write'], allowed_kinds: ['critique'], expires_at: null }
+    ]);
+    const s2 = await startServer({ AUTH_KEYS: keys2, HUB_API_KEY: 'legacy-secret' });
+    try {
+      const auth2 = 'Bearer ak_ak_crit_only2.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+      const r4 = await mcpPost(s2, '/mcp/critonly2', auth2, { id: 'crit-mcp-1', parent_id: 'empty-root', topic: 't-ak2', text: 'no kind via mcp' });
+      assert.ok(/isError":\s*true/.test(r4.text), 'missing kind via MCP with [critique] should error: ' + r4.text);
+      assert.ok(/not allowed/.test(r4.text), 'missing kind via MCP with [critique] should mention not allowed: ' + r4.text);
+    } finally { await s2.stop(); }
+  } finally { await s.stop(); }
+});

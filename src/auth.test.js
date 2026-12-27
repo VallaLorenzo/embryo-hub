@@ -288,6 +288,21 @@ test('checkAllowedKind: trimmed matching', () => {
   assert.strictEqual(auth.checkAllowedKind(p, 'critique'), true);
 });
 
+test('checkAllowedKind: empty kind counts as claim', () => {
+  const p = { id: 'k1', passport: 'nemotron', scopes: ['read', 'write'], allowed_kinds: ['claim', 'critique'] };
+  assert.strictEqual(auth.checkAllowedKind(p, undefined), true);
+  assert.strictEqual(auth.checkAllowedKind(p, null), true);
+  assert.strictEqual(auth.checkAllowedKind(p, ''), true);
+  assert.strictEqual(auth.checkAllowedKind(p, ' '), true);
+});
+
+test('checkAllowedKind: empty kind forbidden when claim not in list', () => {
+  const p = { id: 'k1', passport: 'nemotron', scopes: ['read', 'write'], allowed_kinds: ['critique'] };
+  assert.strictEqual(auth.checkAllowedKind(p, undefined), false);
+  assert.strictEqual(auth.checkAllowedKind(p, null), false);
+  assert.strictEqual(auth.checkAllowedKind(p, ''), false);
+});
+
 test('checkAllowedKind: null principal => false', () => {
   assert.strictEqual(auth.checkAllowedKind(null, 'claim'), false);
 });

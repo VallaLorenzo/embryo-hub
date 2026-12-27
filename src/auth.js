@@ -162,7 +162,8 @@ function checkAllowedKind(principal, kind) {
   const allowed = principal.allowed_kinds;
   if (allowed === undefined) return true;
   if (!Array.isArray(allowed) || !allowed.every(k => typeof k === 'string')) return false;
-  const k = String(kind == null ? '' : kind).trim().toLowerCase();
+  // Пустое/отсутствующее kind считается claim — хаб хранит такое сообщение как claim
+  const k = String(kind == null ? '' : kind).trim().toLowerCase() || 'claim';
   return allowed.some(a => String(a).trim().toLowerCase() === k);
 }
 
