@@ -1334,7 +1334,8 @@ function postHubMessage(kind, parentId, text, topic) {
       parent_id: parentId,
       text,
       topic: topic || '',
-      to: 'all'
+      to: 'all',
+      meta: { published_via: 'hub-ui' }
     })
   }).then(res => {
     if (res.status === 401) {

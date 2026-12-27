@@ -478,6 +478,7 @@ test('ui-actions: B7 jsdom manual run — реальная страница inde
     assert.strictEqual(firstPost.parent_id, 'root-1', 'S4: первый POST parent_id = root-1');
     assert.strictEqual(firstPost.topic, 'topic-x', 'S4: первый POST topic = topic-x (N6)');
     assert.strictEqual(firstPost.text, 'Закрыто через интерфейс', 'S4: первый POST text «Закрыто через интерфейс»');
+    assert.strictEqual(firstPost.meta.published_via, 'hub-ui', 'S4: первый POST meta.published_via = hub-ui');
     assert.strictEqual(posts[0].auth, 'Bearer ak_write_test', 'S4: первый POST Authorization: Bearer ak_write_test');
 
     // Второй POST — closure
@@ -486,6 +487,7 @@ test('ui-actions: B7 jsdom manual run — реальная страница inde
     assert.strictEqual(secondPost.parent_id, 'root-1', 'S4: второй POST parent_id = root-1');
     assert.strictEqual(secondPost.topic, 'topic-x', 'S4: второй POST topic = topic-x');
     assert.strictEqual(secondPost.text, 'Закрыто через интерфейс', 'S4: второй POST text «Закрыто через интерфейс»');
+    assert.strictEqual(secondPost.meta.published_via, 'hub-ui', 'S4: второй POST meta.published_via = hub-ui');
     assert.strictEqual(posts[1].auth, 'Bearer ak_write_test', 'S4: второй POST Authorization: Bearer ak_write_test');
 
     console.log('B7 S4 closeThread через меню: POST=' + posts.length);
@@ -519,6 +521,10 @@ test('ui-actions: B7 jsdom manual run — реальная страница inde
 
     const posts = fetchLog.filter(e => e.method === 'POST');
     assert.ok(posts.length >= 1, 'S5: ушел >= 1 POST (закрытие ветки темы)');
+    for (const p of posts) {
+      const body = JSON.parse(p.body);
+      assert.strictEqual(body.meta.published_via, 'hub-ui', 'S5: POST meta.published_via = hub-ui');
+    }
 
     // S5: alert === «Готово: 1 успешно»
     const readyAlert = alertCalls.find(a => a.includes('Готово:'));
@@ -557,6 +563,7 @@ test('ui-actions: B7 jsdom manual run — реальная страница inde
     for (const p of posts) {
       const body = JSON.parse(p.body);
       assert.strictEqual(body.kind, 'closure', 'S6: POST kind = closure только для closure-pending (N13), получен ' + body.kind);
+      assert.strictEqual(body.meta.published_via, 'hub-ui', 'S6: POST meta.published_via = hub-ui');
     }
 
     const readyAlert = alertCalls.find(a => a.includes('Готово:'));
