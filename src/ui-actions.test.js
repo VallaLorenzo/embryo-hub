@@ -8,7 +8,8 @@ const EmbryoUiActions = require('../public/ui-actions.js');
 const {
   STATUS_OPEN, STATUS_CLOSURE_PENDING, STATUS_CLOSED, STATUS_CLOSED_DISPUTED,
   threadStatusOf, getRootsByTopic, availableActionsForThread,
-  availableActionsForTopic, closeStepsForStatus, defaultCloseText, defaultReopenText, FORBIDDEN_KINDS
+  availableActionsForTopic, closeStepsForStatus, defaultCloseText, defaultReopenText, FORBIDDEN_KINDS,
+  isHidden, PRIVILEGED_ROOT_KINDS, defaultHideText, defaultUnhideText
 } = EmbryoUiActions;
 
 const base = '2026-12-26T00:00:00Z';
@@ -65,10 +66,13 @@ test('ui-actions: threadStatusOf closed-disputed -> open via reopen', () => {
 
 // --- availableActionsForThread ---
 
-test('ui-actions: availableActionsForThread open -> closeThread only (hasWrite)', () => {
+test('ui-actions: availableActionsForThread open -> closeThread + hideThread (hasWrite)', () => {
   const msgs = [msg('r1', 'claim', t(0))];
   const acts = availableActionsForThread(msgs, 'r1', true);
-  assert.deepStrictEqual(acts, [{ id: 'closeThread', label: 'Закрыть ветку', status: STATUS_OPEN }]);
+  assert.deepStrictEqual(acts, [
+    { id: 'closeThread', label: 'Закрыть ветку', status: STATUS_OPEN },
+    { id: 'hideThread', label: 'Скрыть ветку', status: STATUS_OPEN }
+  ]);
 });
 
 test('ui-actions: availableActionsForThread closure-pending -> closeThread only', () => {
@@ -77,9 +81,10 @@ test('ui-actions: availableActionsForThread closure-pending -> closeThread only'
     msg('c1', 'closure-proposal', t(5), 'r1')
   ];
   const acts = availableActionsForThread(msgs, 'r1', true);
-  assert.strictEqual(acts.length, 1);
+  assert.strictEqual(acts.length, 2);
   assert.strictEqual(acts[0].id, 'closeThread');
   assert.strictEqual(acts[0].status, STATUS_CLOSURE_PENDING);
+  assert.strictEqual(acts[1].id, 'hideThread');
 });
 
 test('ui-actions: availableActionsForThread closed -> reopenThread only', () => {
@@ -89,9 +94,10 @@ test('ui-actions: availableActionsForThread closed -> reopenThread only', () => 
     msg('c2', 'closure', t(10), 'r1')
   ];
   const acts = availableActionsForThread(msgs, 'r1', true);
-  assert.strictEqual(acts.length, 1);
+  assert.strictEqual(acts.length, 2);
   assert.strictEqual(acts[0].id, 'reopenThread');
   assert.strictEqual(acts[0].status, STATUS_CLOSED);
+  assert.strictEqual(acts[1].id, 'hideThread');
 });
 
 test('ui-actions: availableActionsForThread closed-disputed -> reopenThread only', () => {
@@ -102,9 +108,10 @@ test('ui-actions: availableActionsForThread closed-disputed -> reopenThread only
     msg('c3', 'critique', t(15), 'r1')
   ];
   const acts = availableActionsForThread(msgs, 'r1', true);
-  assert.strictEqual(acts.length, 1);
+  assert.strictEqual(acts.length, 2);
   assert.strictEqual(acts[0].id, 'reopenThread');
   assert.strictEqual(acts[0].status, STATUS_CLOSED_DISPUTED);
+  assert.strictEqual(acts[1].id, 'hideThread');
 });
 
 test('ui-actions: availableActionsForThread no actions without write key', () => {
@@ -572,4 +579,102 @@ test('ui-actions: B7 jsdom manual run — реальная страница inde
 
     console.log('B7 S6 closure-pending: POST=' + posts.length + ', все kind=closure (N13), alert=' + JSON.stringify(readyAlert));
   }
+});
+
+// --- ui-3: hide/unhide (чистые функции) ---
+
+const hmsg = (id, kind, created_at, target_id, parent_id, topic) => ({
+  id, kind, created_at, parent_id: parent_id || target_id || null, topic: topic || 'topic-a',
+  text: 'msg ' + id, meta: target_id ? { target_id } : undefined
+});
+
+test('ui-3: threadStatusOf ignores hide/unhide events', () => {
+  const msgs = [
+    hmsg('r1', 'claim', t(0), null, null),
+    hmsg('hide1', 'hide', t(5), 'r1'),
+    hmsg('unhide1', 'unhide', t(10), 'r1'),
+    hmsg('hide2', 'hide', t(15), 'r1')
+  ];
+  assert.strictEqual(threadStatusOf(msgs, 'r1'), STATUS_OPEN);
+
+  const closed = [
+    hmsg('r2', 'claim', t(0), null, null),
+    hmsg('cp', 'closure-proposal', t(5), 'r2'),
+    hmsg('cl', 'closure', t(10), 'r2'),
+    hmsg('hide3', 'hide', t(15), 'r2')
+  ];
+  assert.strictEqual(threadStatusOf(closed, 'r2'), STATUS_CLOSED);
+});
+
+test('ui-3: isHidden uses the latest hide/unhide by created_at for target root', () => {
+  const base = [hmsg('r1', 'claim', t(0), null, null), hmsg('r2', 'claim', t(0), null, null)];
+  assert.strictEqual(isHidden(base, 'r1'), false);
+
+  const hidden = [...base, hmsg('h1', 'hide', t(10), 'r1')];
+  assert.strictEqual(isHidden(hidden, 'r1'), true);
+  assert.strictEqual(isHidden(hidden, 'r2'), false, 'event of another root is ignored');
+
+  // unsorted input: hide at t(20) wins over earlier unhide at t(5)
+  const unhiddenThenHidden = [...base,
+    hmsg('u1', 'unhide', t(5), 'r1'),
+    hmsg('h2', 'hide', t(20), 'r1')
+  ];
+  assert.strictEqual(isHidden(unhiddenThenHidden, 'r1'), true);
+
+  // unsorted input: unhide at t(20) wins over earlier hide at t(5)
+  const hiddenThenUnhidden = [...base,
+    hmsg('u2', 'unhide', t(20), 'r1'),
+    hmsg('h3', 'hide', t(5), 'r1')
+  ];
+  assert.strictEqual(isHidden(hiddenThenUnhidden, 'r1'), false);
+});
+
+test('ui-3: availableActionsForThread returns unhideThread for hidden branch and hides controls for privileged root', () => {
+  const hiddenOpen = [
+    hmsg('r1', 'claim', t(0), null, null),
+    hmsg('h1', 'hide', t(5), 'r1')
+  ];
+  const acts = availableActionsForThread(hiddenOpen, 'r1', true);
+  assert.ok(acts.some(a => a.id === 'unhideThread'), 'unhideThread available for hidden branch');
+  assert.ok(!acts.some(a => a.id === 'hideThread'), 'hideThread not available for hidden branch');
+
+  for (const kind of ['canon-accepted', 'passport-register', 'handoff-accept', 'key-issued', 'key-revoked']) {
+    const privileged = [hmsg('rp', kind, t(0), null, null)];
+    const pacts = availableActionsForThread(privileged, 'rp', true);
+    assert.ok(!pacts.some(a => a.id === 'hideThread' || a.id === 'unhideThread'), kind + ': no hide/unhide controls');
+  }
+  assert.ok(PRIVILEGED_ROOT_KINDS.has('canon-accepted'));
+});
+
+test('ui-3: availableActionsForTopic offers hideClosedTopic / unhideTopic by hidden state and excludes privileged roots', () => {
+  const msgs = [
+    hmsg('r1', 'claim', t(0), null, null, 'topic-a'),
+    hmsg('cp', 'closure-proposal', t(5), 'r1', 'r1', 'topic-a'),
+    hmsg('cl', 'closure', t(10), 'r1', 'r1', 'topic-a')
+  ];
+  let ids = availableActionsForTopic(msgs, 'topic-a', true).map(a => a.id);
+  assert.ok(ids.includes('hideClosedTopic'), 'closed branch can be hidden from topic menu');
+  assert.ok(!ids.includes('unhideTopic'), 'nothing hidden yet');
+
+  const hidden = [...msgs, hmsg('h1', 'hide', t(15), 'r1', 'r1', 'topic-a')];
+  ids = availableActionsForTopic(hidden, 'topic-a', true).map(a => a.id);
+  assert.ok(!ids.includes('hideClosedTopic'), 'already hidden closed branch is not offered for hide');
+  assert.ok(ids.includes('unhideTopic'), 'hidden branch offered for unhide');
+
+  const privileged = [
+    hmsg('rp', 'canon-accepted', t(0), null, null, 'topic-b'),
+    hmsg('cp2', 'closure-proposal', t(5), 'rp', 'rp', 'topic-b'),
+    hmsg('cl2', 'closure', t(10), 'rp', 'rp', 'topic-b')
+  ];
+  ids = availableActionsForTopic(privileged, 'topic-b', true).map(a => a.id);
+  assert.ok(!ids.includes('hideClosedTopic'), 'privileged root must not be offered for hide');
+});
+
+test('ui-3: defaultHideText / defaultUnhideText', () => {
+  assert.strictEqual(defaultHideText(''), 'Скрыто через интерфейс');
+  assert.strictEqual(defaultHideText(null), 'Скрыто через интерфейс');
+  assert.strictEqual(defaultHideText('дубль'), 'дубль');
+  assert.strictEqual(defaultUnhideText(''), 'Возвращено из скрытых через интерфейс');
+  assert.strictEqual(defaultUnhideText(undefined), 'Возвращено из скрытых через интерфейс');
+  assert.strictEqual(defaultUnhideText('ошибка'), 'ошибка');
 });

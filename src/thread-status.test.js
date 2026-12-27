@@ -135,6 +135,38 @@ test('messages are sorted by created_at regardless of input order', async (t) =>
   assert.strictEqual(result.closed_at, '2026-12-20T10:10:00Z');
 });
 
+test('hide/unhide do not change thread_status and do not enter after_closure_ids', async (t) => {
+  const result = computeThreadStatus([
+    msg('m1', 'claim', '2026-12-20T10:00:00Z'),
+    msg('m2', 'closure-proposal', '2026-12-20T10:05:00Z'),
+    msg('m3', 'closure', '2026-12-20T10:10:00Z'),
+    msg('m4', 'hide', '2026-12-20T10:15:00Z'),
+    msg('m5', 'unhide', '2026-12-20T10:20:00Z'),
+    msg('m6', 'hide', '2026-12-20T10:25:00Z')
+  ]);
+  assert.strictEqual(result.thread_status, 'closed');
+  assert.strictEqual(result.closed_at, '2026-12-20T10:10:00Z');
+  assert.deepStrictEqual(result.after_closure_ids, []);
+});
+
+test('hide between closure-proposal and closure keeps closure-pending; unhide keeps open', async (t) => {
+  const pending = computeThreadStatus([
+    msg('m1', 'claim', '2026-12-20T10:00:00Z'),
+    msg('m2', 'closure-proposal', '2026-12-20T10:05:00Z'),
+    msg('m3', 'hide', '2026-12-20T10:07:00Z')
+  ]);
+  assert.strictEqual(pending.thread_status, 'closure-pending');
+  assert.deepStrictEqual(pending.after_closure_ids, []);
+
+  const open = computeThreadStatus([
+    msg('m1', 'claim', '2026-12-20T10:00:00Z'),
+    msg('m2', 'hide', '2026-12-20T10:05:00Z'),
+    msg('m3', 'unhide', '2026-12-20T10:10:00Z')
+  ]);
+  assert.strictEqual(open.thread_status, 'open');
+  assert.deepStrictEqual(open.after_closure_ids, []);
+});
+
 test('full closure cycle: open -> closed-disputed -> reopen -> closed again', async (t) => {
   const result = computeThreadStatus([
     msg('m1', 'claim', '2026-12-20T10:00:00Z'),

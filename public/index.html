@@ -240,6 +240,16 @@
 
     /* Подсказка о нужном ключе */
     .ctx-no-key { color: #d32f2f; font-size: 0.8rem; margin-top: 0.5rem; text-align: center; }
+
+    /* ui-3: скрытые ветки (скрытие только в интерфейсе) */
+    .hidden-badge { display: inline-block; padding: 0.1rem 0.4rem; border-radius: 3px; font-size: 0.7rem; background: #eceff1; color: #455a64; margin-left: 0.5rem; }
+    .hidden-branch .msg-text { opacity: 0.6; }
+    .show-hidden-toggle { display: flex; align-items: center; gap: 0.4rem; margin: 0.5rem 0 0.25rem; font-size: 0.85rem; color: #333; }
+    .hidden-hint { color: #777; font-size: 0.75rem; margin: 0.1rem 0 0.5rem; line-height: 1.3; }
+    .ctx-hint { color: #777; font-size: 0.72rem; padding: 0.35rem 0.6rem; max-width: 260px; white-space: normal; border-top: 1px solid #eee; margin-top: 0.25rem; }
+    .node-system-line { font-size: 0.8rem; color: #555; background: #f5f5f5; border-left: 3px solid #90a4ae; border-radius: 3px; padding: 0.35rem 0.6rem; margin: 0.35rem 0; }
+    .kind-hide { background: #eceff1; color: #455a64; }
+    .kind-unhide { background: #e8f5e9; color: #2e7d32; }
   </style>
 </head>
 <body>
@@ -274,6 +284,10 @@
         <select id="statusFilter"><option value="">Все статусы</option></select>
         <select id="fromFilter"><option value="">Все авторы</option></select>
       </div>
+      <label class="show-hidden-toggle" for="showHiddenToggle">
+        <input type="checkbox" id="showHiddenToggle"> Показать скрытые
+      </label>
+      <p class="hidden-hint" id="hiddenHint">скрыто только на этой странице, в API и у агентов ветка видна</p>
       <ul class="message-list" id="messageList"></ul>
 
       <!-- Темы (ui-2, этап A) -->
@@ -318,6 +332,7 @@
     let selectedDigestId = null;
     let activeView = 'messages';
     let apiKey = '';
+    let showHidden = false; // ui-3: переключатель «Показать скрытые», только в памяти страницы
 
     // API key storage: in-memory variable + optional sessionStorage (never URL fragment).
     // A8: ключ не должен попадать в URL — фрагмент больше не пишется.
@@ -391,7 +406,9 @@
       synthesis: 'Синтез',
       'closure-proposal': 'Предложение закрыть',
       closure: 'Закрытие',
-      reopen: 'Переоткрытие'
+      reopen: 'Переоткрытие',
+      hide: 'Скрытие',
+      unhide: 'Возврат из скрытых'
     };
     const kindColors = {
       prompt: '#2e7d32',
@@ -401,7 +418,9 @@
       synthesis: '#7b1fa2',
       'closure-proposal': '#f57c00',
       closure: '#d32f2f',
-      reopen: '#1976d2'
+      reopen: '#1976d2',
+      hide: '#607d8b',
+      unhide: '#2e7d32'
     };
 
     async function fetchMessages() {
@@ -557,6 +576,8 @@
       let closedReached = false;
       for (const msg of msgs) {
         const kind = msg.kind;
+        // ui-3: hide/unhide — только видимость ветки, на статус закрытия не влияют
+        if (kind === 'hide' || kind === 'unhide') continue;
         if (kind === 'closure-proposal' && status === 'open') {
           status = 'closure-pending';
         } else if (kind === 'closure' && status === 'closure-pending') {
@@ -640,6 +661,8 @@
 
       const filtered = [...roots]
         .filter(m => {
+          // ui-3: скрытые ветки по умолчанию не показываются (только при «Показать скрытые»)
+          if (!showHidden && EmbryoUiActions.isHidden(allMessages, m.id)) return false;
           if (topic && m.topic !== topic) return false;
           if (kind && m.kind !== kind) return false;
           if (status && m.status !== status) return false;
@@ -665,11 +688,13 @@
         const branch = branchByRoot.get(m.id) || [m];
         const tStatus = computeThreadStatus(branch);
         const total = branch.length;
+        const hidden = EmbryoUiActions.isHidden(allMessages, m.id);
         return `
-          <li data-id="${escapeHtml(m.id)}" class="${selectedId === m.id ? 'selected' : ''} thread-item">
+          <li data-id="${escapeHtml(m.id)}" class="${selectedId === m.id ? 'selected' : ''} thread-item${hidden ? ' hidden-branch' : ''}">
             <div class="msg-meta">
               <span class="msg-kind kind-${escapeHtml(m.kind)}">${escapeHtml(kindLabels[m.kind] || m.kind)}</span>
               <span class="thread-status-badge ${statusClass(tStatus)}">${escapeHtml(statusLabel[tStatus] || tStatus)}</span>
+              ${hidden ? '<span class="hidden-badge">скрыта</span>' : ''}
               ${m.topic ? ` · ${escapeHtml(m.topic)}` : ''}
               · Round ${escapeHtml(m.round)}
               · ${escapeHtml(m.from)} → ${escapeHtml(m.to)}
@@ -706,8 +731,14 @@
         return;
       }
       // N7: подсчёт статусов за один проход по корням темы
-      list.innerHTML = topics.map(topic => {
-        const roots = allMessages.filter(m => !m.parent_id && m.topic === topic);
+      // ui-3: скрытые ветки по умолчанию не считаются; тема без видимых веток не показывается
+      const topicItems = [];
+      for (const topic of topics) {
+        const allRoots = allMessages.filter(m => !m.parent_id && m.topic === topic);
+        const roots = showHidden
+          ? allRoots
+          : allRoots.filter(r => !EmbryoUiActions.isHidden(allMessages, r.id));
+        if (allRoots.length > 0 && roots.length === 0) continue;
         let openCount = 0, closedCount = 0, pendingCount = 0;
         for (const r of roots) {
           const s = EmbryoUiActions.threadStatusOf(allMessages, r.id);
@@ -715,14 +746,19 @@
           else if (s === 'closure-pending') pendingCount++;
           else closedCount++;
         }
-        return `
+        topicItems.push(`
           <li data-topic="${escapeHtml(topic)}" class="topic-item">
             <span class="topic-name">${escapeHtml(topic)}</span>
             <span class="topic-count">(${openCount} открыто, ${pendingCount} на закрытие, ${closedCount} закрыто)</span>
             <button type="button" class="topic-actions-btn" data-topic="${escapeHtml(topic)}" title="Действия над темой">⋮</button>
           </li>
-        `;
-      }).join('');
+        `);
+      }
+      if (topicItems.length === 0) {
+        list.innerHTML = '<li class="empty-state">Нет тем</li>';
+        return;
+      }
+      list.innerHTML = topicItems.join('');
 
       list.querySelectorAll('.topic-actions-btn').forEach(btn => {
         btn.addEventListener('click', (e) => {
@@ -892,12 +928,26 @@
     function renderTreeNode(node, isRoot, afterClosureIds) {
       const msg = node.msg || {};
       const wrap = el('div', 'tree-node');
+      const hasChildren = Array.isArray(node.children) && node.children.length > 0;
+      const collapsed = collapsedNodeIds.has(msg.id);
+
+      // ui-3: hide/unhide — короткая системная строка без карточки и лишнего шума
+      if (msg.kind === 'hide' || msg.kind === 'unhide') {
+        const fullText = (msg.text === null || msg.text === undefined) ? '' : String(msg.text);
+        wrap.appendChild(el('div', 'node-system-line',
+          (kindLabels[msg.kind] || msg.kind) + ': ' + fullText + ' — ' + String(msg.from || '') + ', ' + formatTime(msg.created_at)));
+        if (hasChildren && !collapsed) {
+          const childrenWrap = el('div', 'node-children');
+          node.children.forEach(child => childrenWrap.appendChild(renderTreeNode(child, false, afterClosureIds)));
+          wrap.appendChild(childrenWrap);
+        }
+        return wrap;
+      }
+
       const card = el('div', 'node-card ' + (isRoot ? 'root' : 'reply'));
       if (msg.id === selectedId) card.classList.add('selected-node');
 
       const header = el('div', 'node-header');
-      const hasChildren = Array.isArray(node.children) && node.children.length > 0;
-      const collapsed = collapsedNodeIds.has(msg.id);
 
       if (hasChildren) {
         // Сворачивание/разворачивание поддерева
@@ -1042,6 +1092,56 @@ const contextActions = [
       });
     },
     run(ctx) { return reopenTopic(ctx.id); }
+  },
+  // ui-3: скрытие/возврат ветки и массовые операции по теме
+  {
+    id: 'hideThread',
+    label: 'Скрыть ветку',
+    isAvailable(ctx) {
+      if (ctx.type !== 'thread') return false;
+      if (!canWrite()) return false;
+      const root = rootById(ctx.id);
+      if (!root || EmbryoUiActions.isPrivilegedRootKind(root.kind)) return false;
+      return !isHiddenBranch(ctx.id);
+    },
+    run(ctx) { return hideThread(ctx.id); }
+  },
+  {
+    id: 'unhideThread',
+    label: 'Вернуть из скрытых',
+    isAvailable(ctx) {
+      if (ctx.type !== 'thread') return false;
+      if (!canWrite()) return false;
+      const root = rootById(ctx.id);
+      if (!root || EmbryoUiActions.isPrivilegedRootKind(root.kind)) return false;
+      return isHiddenBranch(ctx.id);
+    },
+    run(ctx) { return unhideThread(ctx.id); }
+  },
+  {
+    id: 'hideClosedTopic',
+    label: 'Скрыть все закрытые ветки темы',
+    isAvailable(ctx) {
+      if (ctx.type !== 'topic') return false;
+      if (!canWrite()) return false;
+      return getRootsByTopic(ctx.id).some(r => {
+        if (EmbryoUiActions.isPrivilegedRootKind(r.kind)) return false;
+        if (isHiddenBranch(r.id)) return false;
+        const s = threadStatusOf(r.id);
+        return s === 'closed' || s === 'closed-disputed';
+      });
+    },
+    run(ctx) { return hideClosedTopic(ctx.id); }
+  },
+  {
+    id: 'unhideTopic',
+    label: 'Вернуть все скрытые ветки темы',
+    isAvailable(ctx) {
+      if (ctx.type !== 'topic') return false;
+      if (!canWrite()) return false;
+      return getRootsByTopic(ctx.id).some(r => !EmbryoUiActions.isPrivilegedRootKind(r.kind) && isHiddenBranch(r.id));
+    },
+    run(ctx) { return unhideTopic(ctx.id); }
   }
 ];
 
@@ -1075,6 +1175,19 @@ function threadStatusOf(rootId) {
 function getRootsByTopic(topic) {
   return EmbryoUiActions.getRootsByTopic(allMessages, topic);
 }
+
+// ui-3: скрыта ли ветка (последнее событие hide/unhide по корню)
+function isHiddenBranch(rootId) {
+  return EmbryoUiActions.isHidden(allMessages, rootId);
+}
+
+// Корневое сообщение ветки по id
+function rootById(rootId) {
+  return allMessages.find(m => m.id === rootId && !m.parent_id) || null;
+}
+
+// Честная подсказка про скрытие (в меню и в панели)
+const HIDE_HINT = 'скрыто только на этой странице, в API и у агентов ветка видна';
 
 // Тема корневого сообщения ветки (для передачи в postHubMessage)
 function rootTopicOf(rootId) {
@@ -1115,10 +1228,15 @@ function openContextMenu(type, id, anchor, x, y) {
   }
 
   // N14: показывать в меню только действия своего уровня (thread/topic)
+  // ui-3: для веток с привилегированным корнем пункты скрытия/возврата не показываются
+  const ctxRoot = type === 'thread' ? rootById(id) : null;
+  const ctxRootPrivileged = !!(ctxRoot && EmbryoUiActions.isPrivilegedRootKind(ctxRoot.kind));
   const actionsForType = contextActions.filter(action => {
     const isThreadAction = action.id.endsWith('Thread');
     const isTopicAction = action.id.endsWith('Topic');
-    return (type === 'thread' && isThreadAction) || (type === 'topic' && isTopicAction);
+    if (!((type === 'thread' && isThreadAction) || (type === 'topic' && isTopicAction))) return false;
+    if (ctxRootPrivileged && (action.id === 'hideThread' || action.id === 'unhideThread')) return false;
+    return true;
   });
   actionsForType.forEach(action => {
     const available = action.isAvailable({ type, id });
@@ -1147,6 +1265,14 @@ function openContextMenu(type, id, anchor, x, y) {
     item.disabled = true;
     menu.appendChild(item);
     ctxMenu.items.push(item);
+  }
+
+  // ui-3: подсказка о том, что скрытие действует только на этой странице
+  if (actionsForType.length > 0) {
+    const hint = document.createElement('div');
+    hint.className = 'ctx-hint';
+    hint.textContent = HIDE_HINT;
+    menu.appendChild(hint);
   }
 
   menu.style.left = Math.max(0, Math.min(x, window.innerWidth - menu.offsetWidth - 10)) + 'px';
@@ -1285,6 +1411,67 @@ function reopenTopic(topic) {
   });
 }
 
+function hideThread(rootId) {
+  return new Promise((resolve, reject) => {
+    showConfirmDialog(
+      'Скрыть ветку',
+      'Скрыть ветку "' + escapeHtml(rootId) + '" на этой странице?\n\n' + HIDE_HINT,
+      (reason) => {
+        executeSteps(rootId, ['hide'], reason, resolve, reject, 'hide');
+      },
+      () => resolve({ cancelled: true })
+    );
+  });
+}
+
+function unhideThread(rootId) {
+  return new Promise((resolve, reject) => {
+    showConfirmDialog(
+      'Вернуть из скрытых',
+      'Вернуть ветку "' + escapeHtml(rootId) + '" из скрытых?\n\n' + HIDE_HINT,
+      (reason) => {
+        executeSteps(rootId, ['unhide'], reason, resolve, reject, 'unhide');
+      },
+      () => resolve({ cancelled: true })
+    );
+  });
+}
+
+function hideClosedTopic(topic) {
+  const roots = getRootsByTopic(topic).filter(r => {
+    if (EmbryoUiActions.isPrivilegedRootKind(r.kind)) return false;
+    if (isHiddenBranch(r.id)) return false;
+    const s = threadStatusOf(r.id);
+    return s === 'closed' || s === 'closed-disputed';
+  });
+  return new Promise((resolve, reject) => {
+    showConfirmDialog(
+      'Скрыть закрытые ветки темы',
+      'Скрыть ' + roots.length + ' закрытую(-е) ветку(-и) темы "' + topic + '"?\n' + roots.map(r => r.id).join('\n') + '\n\n' + HIDE_HINT,
+      (reason) => {
+        executeBulk(roots, ['hide'], reason, resolve, reject, 'hide');
+      },
+      () => resolve({ cancelled: true })
+    );
+  });
+}
+
+function unhideTopic(topic) {
+  const roots = getRootsByTopic(topic).filter(r => {
+    return !EmbryoUiActions.isPrivilegedRootKind(r.kind) && isHiddenBranch(r.id);
+  });
+  return new Promise((resolve, reject) => {
+    showConfirmDialog(
+      'Вернуть скрытые ветки темы',
+      'Вернуть ' + roots.length + ' скрытую(-е) ветку(-и) темы "' + topic + '" из скрытых?\n' + roots.map(r => r.id).join('\n') + '\n\n' + HIDE_HINT,
+      (reason) => {
+        executeBulk(roots, ['unhide'], reason, resolve, reject, 'unhide');
+      },
+      () => resolve({ cancelled: true })
+    );
+  });
+}
+
 function executeSteps(rootId, steps, reason, resolve, reject, operation) {
   let idx = 0;
   function next() {
@@ -1295,8 +1482,14 @@ function executeSteps(rootId, steps, reason, resolve, reject, operation) {
       reject(new Error('Действие запрещено: ' + kind));
       return;
     }
-    const text = (operation === 'reopen' ? EmbryoUiActions.defaultReopenText(reason) : EmbryoUiActions.defaultCloseText(reason));
-    postHubMessage(kind, rootId, text, rootTopicOf(rootId)).then(() => {
+    let text;
+    if (kind === 'hide') text = EmbryoUiActions.defaultHideText(reason);
+    else if (kind === 'unhide') text = EmbryoUiActions.defaultUnhideText(reason);
+    else if (operation === 'reopen') text = EmbryoUiActions.defaultReopenText(reason);
+    else text = EmbryoUiActions.defaultCloseText(reason);
+    // ui-3: hide/unhide несут meta.target_id = корень ветки
+    const extraMeta = (kind === 'hide' || kind === 'unhide') ? { target_id: rootId } : null;
+    postHubMessage(kind, rootId, text, rootTopicOf(rootId), extraMeta).then(() => {
       idx++;
       next();
     }).catch(reject);
@@ -1325,7 +1518,8 @@ function executeBulk(roots, stepsOrFn, reason, resolve, reject, operation) {
   next();
 }
 
-function postHubMessage(kind, parentId, text, topic) {
+function postHubMessage(kind, parentId, text, topic, extraMeta) {
+  const meta = Object.assign({ published_via: 'hub-ui' }, extraMeta || {});
   return fetch(`${API_BASE}/messages`, {
     method: 'POST',
     headers: getAuthHeaders(),
@@ -1335,7 +1529,7 @@ function postHubMessage(kind, parentId, text, topic) {
       text,
       topic: topic || '',
       to: 'all',
-      meta: { published_via: 'hub-ui' }
+      meta
     })
   }).then(res => {
     if (res.status === 401) {
@@ -1425,6 +1619,12 @@ document.addEventListener('keydown', (e) => {
     });
     ['topicFilter', 'kindFilter', 'statusFilter', 'fromFilter'].forEach(id => {
       document.getElementById(id).addEventListener('change', renderMessageList);
+    });
+
+    // ui-3: переключатель «Показать скрытые» (состояние только в памяти страницы)
+    document.getElementById('showHiddenToggle').addEventListener('change', (e) => {
+      showHidden = !!e.target.checked;
+      renderMessageList();
     });
 
     document.getElementById('viewMessages').addEventListener('click', () => {

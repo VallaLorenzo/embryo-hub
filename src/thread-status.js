@@ -18,6 +18,10 @@ function computeThreadStatus(messages) {
   for (const msg of msgs) {
     const kind = msg.kind;
 
+    // ui-3: hide/unhide — события видимости ветки, не влияют на статус закрытия
+    // и не считаются сообщениями «после закрытия».
+    if (kind === 'hide' || kind === 'unhide') continue;
+
     if (kind === 'closure-proposal' && status === 'open') {
       status = 'closure-pending';
     } else     if (kind === 'closure' && status === 'closure-pending') {

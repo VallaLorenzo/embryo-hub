@@ -633,3 +633,117 @@ test('GET /inbox/:agent with ?since= (empty) -> 200 like no since; with invalid 
     assert.ok(/Invalid since parameter/.test(bad.json.error), bad.text);
   } finally { await s.stop(); }
 });
+
+// --- ui-3: hide/unhide validation on POST /messages ---
+
+test('ui-3 REST: hide/unhide invalid payloads -> 400 with clear error', async () => {
+  const s = await startServer({ AUTH_KEYS: KEYS, HUB_API_KEY: 'legacy-secret' });
+  try {
+    const root = await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ id: 'hide-root-1', topic: 't-hide', text: 'root' }) });
+    assert.strictEqual(root.status, 201, root.text);
+    const child = await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ parent_id: 'hide-root-1', topic: 't-hide', text: 'child' }) });
+    assert.strictEqual(child.status, 201, child.text);
+    const canon = await call(s, 'POST', '/messages', { auth: BOSS, body: msg({ id: 'hide-root-canon', topic: 't-hide', kind: 'canon-accepted', text: 'canon root' }) });
+    assert.strictEqual(canon.status, 201, canon.text);
+
+    // no meta.target_id
+    const noTarget = await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ kind: 'hide', parent_id: 'hide-root-1', topic: 't-hide', text: 'hide' }) });
+    assert.strictEqual(noTarget.status, 400, noTarget.text);
+    assert.ok(/target_id/.test(noTarget.json.error), noTarget.text);
+
+    // non-existent target
+    const missing = await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ kind: 'hide', parent_id: 'nope', topic: 't-hide', text: 'hide', meta: { target_id: 'nope' } }) });
+    assert.strictEqual(missing.status, 400, missing.text);
+    assert.ok(/not found/.test(missing.json.error), missing.text);
+
+    // target is a reply, not a root
+    const notRoot = await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ kind: 'hide', parent_id: child.json.id, topic: 't-hide', text: 'hide', meta: { target_id: child.json.id } }) });
+    assert.strictEqual(notRoot.status, 400, notRoot.text);
+    assert.ok(/root/.test(notRoot.json.error), notRoot.text);
+
+    // parent_id differs from meta.target_id
+    const mismatch = await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ kind: 'unhide', parent_id: child.json.id, topic: 't-hide', text: 'unhide', meta: { target_id: 'hide-root-1' } }) });
+    assert.strictEqual(mismatch.status, 400, mismatch.text);
+    assert.ok(/parent_id/.test(mismatch.json.error), mismatch.text);
+
+    // privileged root kind cannot be hidden
+    const privileged = await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ kind: 'hide', parent_id: 'hide-root-canon', topic: 't-hide', text: 'hide', meta: { target_id: 'hide-root-canon' } }) });
+    assert.strictEqual(privileged.status, 400, privileged.text);
+    assert.ok(/privileged/.test(privileged.json.error), privileged.text);
+
+    // valid hide and unhide -> 201, stored with meta.target_id and audit meta
+    const hide = await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ kind: 'hide', parent_id: 'hide-root-1', topic: 't-hide', text: 'Скрыто через интерфейс', meta: { target_id: 'hide-root-1', published_via: 'hub-ui' } }) });
+    assert.strictEqual(hide.status, 201, hide.text);
+    assert.strictEqual(hide.json.kind, 'hide');
+    assert.strictEqual(hide.json.parent_id, 'hide-root-1');
+    assert.strictEqual(hide.json.meta.target_id, 'hide-root-1');
+    assert.strictEqual(hide.json.meta.published_via, 'hub-ui');
+    assert.strictEqual(hide.json.meta.authenticated_as, 'alpha');
+
+    const unhide = await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ kind: 'unhide', parent_id: 'hide-root-1', topic: 't-hide', text: 'Возвращено из скрытых через интерфейс', meta: { target_id: 'hide-root-1' } }) });
+    assert.strictEqual(unhide.status, 201, unhide.text);
+    assert.strictEqual(unhide.json.kind, 'unhide');
+
+    // hide/unhide do not change thread_status and are not after_closure_ids
+    const thread = await call(s, 'GET', '/thread/hide-root-1?tree=1', { auth: ALPHA });
+    assert.strictEqual(thread.status, 200, thread.text);
+    assert.strictEqual(thread.json.thread_status, 'open');
+    assert.deepStrictEqual(thread.json.after_closure_ids, []);
+
+    // API still returns hide/unhide as is (no server-side filtering)
+    const list = await call(s, 'GET', '/messages?topic=t-hide', { auth: ALPHA });
+    assert.strictEqual(list.status, 200, list.text);
+    const kinds = list.json.messages.map(m => m.kind);
+    assert.ok(kinds.includes('hide') && kinds.includes('unhide'), 'hide/unhide remain visible in API: ' + JSON.stringify(kinds));
+    console.log('ui-3 REST validation ok: kinds=' + JSON.stringify(kinds));
+  } finally { await s.stop(); }
+});
+
+test('ui-3 REST: hide/unhide require scope write (read-only key -> 403)', async () => {
+  const keys = JSON.stringify([
+    { id: 'ro', passport: 'ro', aliases: [], key: 'ak_ro.SECRETRO', scopes: ['read'], expires_at: null }
+  ]);
+  const s = await startServer({ AUTH_KEYS: keys, HUB_API_KEY: 'legacy-secret' });
+  try {
+    const hide = await call(s, 'POST', '/messages', { auth: 'Bearer ak_ro.SECRETRO', body: msg({ kind: 'hide', parent_id: 'x', topic: 't', text: 'hide', meta: { target_id: 'x' } }) });
+    assert.strictEqual(hide.status, 403, hide.text);
+    assert.ok(/scope/.test(hide.json.error), hide.text);
+  } finally { await s.stop(); }
+});
+
+// --- ui-3: hide/unhide through MCP hub_post_message ---
+
+test('ui-3 MCP: hub_post_message validates hide/unhide the same way, kind description includes hide/unhide', async () => {
+  const s = await startServer({ AUTH_KEYS: KEYS, HUB_API_KEY: 'legacy-secret' });
+  try {
+    const toolsList = await call(s, 'POST', '/mcp/alpha', { auth: ALPHA, headers: { Accept: 'application/json, text/event-stream' },
+      body: { jsonrpc: '2.0', id: 1, method: 'tools/list' } });
+    assert.strictEqual(toolsList.status, 200, toolsList.text);
+    assert.ok(/hide/.test(toolsList.text) && /unhide/.test(toolsList.text), 'kind description mentions hide/unhide');
+
+    const root = await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ id: 'mcp-root-1', topic: 't-mcp', text: 'root' }) });
+    assert.strictEqual(root.status, 201, root.text);
+    const child = await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ parent_id: 'mcp-root-1', topic: 't-mcp', text: 'child' }) });
+    assert.strictEqual(child.status, 201, child.text);
+
+    const noTarget = await mcpPost(s, '/mcp/alpha', ALPHA, msg({ kind: 'hide', parent_id: 'mcp-root-1', topic: 't-mcp', text: 'hide' }));
+    assert.ok(/isError":\s*true/.test(noTarget.text), noTarget.text);
+    assert.ok(/target_id/.test(noTarget.text), noTarget.text);
+
+    const notRoot = await mcpPost(s, '/mcp/alpha', ALPHA, msg({ kind: 'hide', parent_id: child.json.id, topic: 't-mcp', text: 'hide', meta: { target_id: child.json.id } }));
+    assert.ok(/isError":\s*true/.test(notRoot.text), notRoot.text);
+    assert.ok(/root/.test(notRoot.text), notRoot.text);
+
+    const ok = await mcpPost(s, '/mcp/alpha', ALPHA, msg({ kind: 'hide', parent_id: 'mcp-root-1', topic: 't-mcp', text: 'Скрыто через интерфейс', meta: { target_id: 'mcp-root-1', published_via: 'hub-ui' } }));
+    assert.ok(!/isError":\s*true/.test(ok.text), ok.text);
+    const rpc = JSON.parse(ok.text);
+    const savedHide = JSON.parse(rpc.result.content[0].text);
+    assert.strictEqual(savedHide.kind, 'hide', ok.text.slice(0, 300));
+    assert.strictEqual(savedHide.parent_id, 'mcp-root-1');
+    assert.strictEqual(savedHide.meta.target_id, 'mcp-root-1');
+
+    const list = await call(s, 'GET', '/messages?topic=t-mcp&kind=hide', { auth: ALPHA });
+    assert.strictEqual(list.status, 200, list.text);
+    assert.ok(list.json.messages.some(m => m.parent_id === 'mcp-root-1' && m.meta && m.meta.target_id === 'mcp-root-1'), 'MCP hide stored with target_id');
+  } finally { await s.stop(); }
+});
