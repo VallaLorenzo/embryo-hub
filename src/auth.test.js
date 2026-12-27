@@ -236,5 +236,61 @@ test('requiresScope: admin kinds are detected regardless of case/whitespace', ()
   assert.strictEqual(auth.requiresScope('Claim '), 'write');
 });
 
+// ---- checkAllowedKind ----
+
+test('checkAllowedKind: no allowed_kinds field => allowed', () => {
+  const p = { id: 'k1', passport: 'nemotron', scopes: ['read', 'write'] };
+  assert.strictEqual(auth.checkAllowedKind(p, 'claim'), true);
+  assert.strictEqual(auth.checkAllowedKind(p, 'closure'), true);
+  assert.strictEqual(auth.checkAllowedKind(p, 'anything'), true);
+});
+
+test('checkAllowedKind: allowed_kinds array including kind => allowed', () => {
+  const p = { id: 'k1', passport: 'nemotron', scopes: ['read', 'write'], allowed_kinds: ['claim', 'critique'] };
+  assert.strictEqual(auth.checkAllowedKind(p, 'claim'), true);
+  assert.strictEqual(auth.checkAllowedKind(p, 'critique'), true);
+});
+
+test('checkAllowedKind: allowed_kinds array not including kind => forbidden', () => {
+  const p = { id: 'k1', passport: 'nemotron', scopes: ['read', 'write'], allowed_kinds: ['claim', 'critique'] };
+  assert.strictEqual(auth.checkAllowedKind(p, 'closure'), false);
+  assert.strictEqual(auth.checkAllowedKind(p, 'reopen'), false);
+  assert.strictEqual(auth.checkAllowedKind(p, 'closure-proposal'), false);
+  assert.strictEqual(auth.checkAllowedKind(p, 'hide'), false);
+  assert.strictEqual(auth.checkAllowedKind(p, 'unhide'), false);
+});
+
+test('checkAllowedKind: allowed_kinds not an array => forbidden', () => {
+  const p1 = { id: 'k1', passport: 'nemotron', scopes: ['read', 'write'], allowed_kinds: 'claim' };
+  const p2 = { id: 'k1', passport: 'nemotron', scopes: ['read', 'write'], allowed_kinds: 42 };
+  const p3 = { id: 'k1', passport: 'nemotron', scopes: ['read', 'write'], allowed_kinds: null };
+  const p4 = { id: 'k1', passport: 'nemotron', scopes: ['read', 'write'], allowed_kinds: { claim: true } };
+  assert.strictEqual(auth.checkAllowedKind(p1, 'claim'), false);
+  assert.strictEqual(auth.checkAllowedKind(p2, 'claim'), false);
+  assert.strictEqual(auth.checkAllowedKind(p3, 'claim'), false);
+  assert.strictEqual(auth.checkAllowedKind(p4, 'claim'), false);
+});
+
+test('checkAllowedKind: allowed_kinds array with non-string element => forbidden', () => {
+  const p = { id: 'k1', passport: 'nemotron', scopes: ['read', 'write'], allowed_kinds: ['claim', 42] };
+  assert.strictEqual(auth.checkAllowedKind(p, 'claim'), false);
+});
+
+test('checkAllowedKind: case-insensitive matching', () => {
+  const p = { id: 'k1', passport: 'nemotron', scopes: ['read', 'write'], allowed_kinds: ['CLAIM', 'Critique'] };
+  assert.strictEqual(auth.checkAllowedKind(p, 'claim'), true);
+  assert.strictEqual(auth.checkAllowedKind(p, 'CRITIQUE'), true);
+});
+
+test('checkAllowedKind: trimmed matching', () => {
+  const p = { id: 'k1', passport: 'nemotron', scopes: ['read', 'write'], allowed_kinds: [' claim ', ' critique '] };
+  assert.strictEqual(auth.checkAllowedKind(p, 'claim'), true);
+  assert.strictEqual(auth.checkAllowedKind(p, 'critique'), true);
+});
+
+test('checkAllowedKind: null principal => false', () => {
+  assert.strictEqual(auth.checkAllowedKind(null, 'claim'), false);
+});
+
 // restore env after all tests
 test.after(() => restoreEnv());

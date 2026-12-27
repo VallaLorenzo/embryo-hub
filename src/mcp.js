@@ -169,6 +169,9 @@ function createMcpHandler({ store, readBody, sendJson }) {
           if (required && !auth.hasScope(principal, required)) {
             throw new Error(`Forbidden: kind "${payload.kind}" requires scope "${required}"`);
           }
+          if (!auth.checkAllowedKind(principal, payload.kind)) {
+            throw new Error(`Forbidden: kind "${payload.kind}" not allowed for this key`);
+          }
           await validateHideUnhideWithStore(payload, store);
           return await store.appendMessage(payload);
         }
@@ -184,6 +187,9 @@ function createMcpHandler({ store, readBody, sendJson }) {
         const required = auth.requiresScope(args.message.kind);
         if (required && !auth.hasScope({ scopes: ['read', 'write', 'close:threads', 'admin:coordinator', 'write:digest'] }, required)) {
           throw new Error(`Forbidden: kind "${args.message.kind}" requires scope "${required}"`);
+        }
+        if (!auth.checkAllowedKind({ scopes: ['read', 'write', 'close:threads', 'admin:coordinator', 'write:digest'] }, args.message.kind)) {
+          throw new Error(`Forbidden: kind "${args.message.kind}" not allowed for this key`);
         }
         await validateHideUnhideWithStore(args.message, store);
         return await store.appendMessage(args.message);

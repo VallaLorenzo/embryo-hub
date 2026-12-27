@@ -747,3 +747,91 @@ test('ui-3 MCP: hub_post_message validates hide/unhide the same way, kind descri
     assert.ok(list.json.messages.some(m => m.parent_id === 'mcp-root-1' && m.meta && m.meta.target_id === 'mcp-root-1'), 'MCP hide stored with target_id');
   } finally { await s.stop(); }
 });
+
+// --- allowed_kinds restriction ---
+
+test('allowed_kinds: claim/critique allowed, closure/reopen/hide/unhide rejected (REST)', async () => {
+  const keys = JSON.stringify([
+    { id: 'ak_limited', passport: 'limited', aliases: [], key: 'ak_ak_limited.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', scopes: ['read', 'write'], allowed_kinds: ['claim', 'critique'], expires_at: null }
+  ]);
+  const s = await startServer({ AUTH_KEYS: keys, HUB_API_KEY: 'legacy-secret' });
+  try {
+    const auth = 'Bearer ak_ak_limited.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+    // claim and critique pass
+    const c = await call(s, 'POST', '/messages', { auth, body: msg({ kind: 'claim', topic: 't', text: 'claim ok' }) });
+    assert.strictEqual(c.status, 201, c.text);
+    const cr = await call(s, 'POST', '/messages', { auth, body: msg({ kind: 'critique', topic: 't', text: 'critique ok' }) });
+    assert.strictEqual(cr.status, 201, cr.text);
+
+    // closure, reopen, closure-proposal, hide, unhide rejected
+    for (const k of ['closure', 'reopen', 'closure-proposal', 'hide', 'unhide']) {
+      const r = await call(s, 'POST', '/messages', { auth, body: msg({ kind: k, topic: 't', text: k }) });
+      assert.strictEqual(r.status, 403, k + ' should be 403: ' + r.text);
+      assert.ok(/not allowed/.test(r.json.error), k + ' error should mention not allowed: ' + r.text);
+    }
+  } finally { await s.stop(); }
+});
+
+test('allowed_kinds: MCP hub_post_message rejects non-allowed kinds', async () => {
+  const keys = JSON.stringify([
+    { id: 'ak_limited', passport: 'limited', aliases: [], key: 'ak_ak_limited.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', scopes: ['read', 'write'], allowed_kinds: ['claim', 'critique'], expires_at: null }
+  ]);
+  const s = await startServer({ AUTH_KEYS: keys, HUB_API_KEY: 'legacy-secret' });
+  try {
+    const auth = 'Bearer ak_ak_limited.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+    const root = await call(s, 'POST', '/messages', { auth, body: msg({ id: 'ak-root-1', kind: 'claim', topic: 't-ak', text: 'root' }) });
+    assert.strictEqual(root.status, 201, root.text);
+
+    // claim and critique through MCP pass
+    const c = await mcpPost(s, '/mcp/limited', auth, msg({ kind: 'claim', parent_id: 'ak-root-1', topic: 't-ak', text: 'claim via mcp' }));
+    assert.ok(!/isError":\s*true/.test(c.text), 'claim via MCP should pass: ' + c.text);
+
+    const cr = await mcpPost(s, '/mcp/limited', auth, msg({ kind: 'critique', parent_id: 'ak-root-1', topic: 't-ak', text: 'critique via mcp' }));
+    assert.ok(!/isError":\s*true/.test(cr.text), 'critique via MCP should pass: ' + cr.text);
+
+    // closure, reopen, closure-proposal, hide, unhide rejected through MCP
+    for (const k of ['closure', 'reopen', 'closure-proposal', 'hide', 'unhide']) {
+      const r = await mcpPost(s, '/mcp/limited', auth, msg({ kind: k, parent_id: 'ak-root-1', topic: 't-ak', text: k }));
+      const text = JSON.stringify(r);
+      assert.ok(/isError":\s*true/.test(r.text), k + ' via MCP should be error: ' + text);
+      assert.ok(/not allowed/.test(text), k + ' via MCP error should mention not allowed: ' + text);
+    }
+  } finally { await s.stop(); }
+});
+
+test('allowed_kinds: key without allowed_kinds field works as before', async () => {
+  const keys = JSON.stringify([
+    { id: 'ak_plain', passport: 'plain', aliases: [], key: 'ak_ak_plain.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', scopes: ['read', 'write'], expires_at: null }
+  ]);
+  const s = await startServer({ AUTH_KEYS: keys, HUB_API_KEY: 'legacy-secret' });
+  try {
+    const auth = 'Bearer ak_ak_plain.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+    // All kinds should pass (no restriction)
+    for (const k of ['claim', 'critique', 'closure', 'reopen', 'closure-proposal', 'dm']) {
+      const r = await call(s, 'POST', '/messages', { auth, body: msg({ kind: k, topic: 't', text: k }) });
+      assert.strictEqual(r.status, 201, k + ' should pass without allowed_kinds: ' + r.text);
+    }
+  } finally { await s.stop(); }
+});
+
+test('allowed_kinds: allowed_kinds not an array of strings => write forbidden', async () => {
+  const cases = [
+    { allowed_kinds: 'claim' },
+    { allowed_kinds: 42 },
+    { allowed_kinds: null },
+    { allowed_kinds: ['claim', 42] },
+    { allowed_kinds: { claim: true } }
+  ];
+  for (const allowedVal of cases) {
+    const keys = JSON.stringify([{ id: 'ak_bad', passport: 'bad', aliases: [], key: 'ak_ak_bad.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', scopes: ['read', 'write'], allowed_kinds: allowedVal.allowed_kinds, expires_at: null }]);
+    const s = await startServer({ AUTH_KEYS: keys, HUB_API_KEY: 'legacy-secret' });
+    try {
+      const auth = 'Bearer ak_ak_bad.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+      const r = await call(s, 'POST', '/messages', { auth, body: msg({ kind: 'claim', topic: 't', text: 'claim' }) });
+      assert.strictEqual(r.status, 403, 'allowed_kinds=' + JSON.stringify(allowedVal) + ' should be 403: ' + r.text);
+    } finally { await s.stop(); }
+  }
+});

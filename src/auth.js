@@ -61,7 +61,8 @@ function validateKey(providedKey) {
     aliases: stored.aliases || [],
     scopes: stored.scopes || [],
     keyId: stored.id,
-    authenticated_as: stored.passport
+    authenticated_as: stored.passport,
+    allowed_kinds: stored.allowed_kinds
   };
 }
 
@@ -151,6 +152,20 @@ function agentMatchesPrincipal(pathAgent, principal) {
   return false;
 }
 
+// Check if principal is allowed to write a message of the given kind.
+// allowed_kinds is optional per key:
+// - field absent => previous behavior (allowed)
+// - field present but not an array of strings => forbidden (write blocked)
+// - field is array of strings => kind must be included (case-insensitive, trimmed)
+function checkAllowedKind(principal, kind) {
+  if (!principal) return false;
+  const allowed = principal.allowed_kinds;
+  if (allowed === undefined) return true;
+  if (!Array.isArray(allowed) || !allowed.every(k => typeof k === 'string')) return false;
+  const k = String(kind == null ? '' : kind).trim().toLowerCase();
+  return allowed.some(a => String(a).trim().toLowerCase() === k);
+}
+
 module.exports = {
   loadAuthKeys,
   hashKey,
@@ -162,7 +177,8 @@ module.exports = {
   normalizeKind,
   parseLegacyKey,
   agentMatchesPrincipal,
-  isProtectedKind
+  isProtectedKind,
+  checkAllowedKind
 };
 
 function isProtectedKind(kind) {

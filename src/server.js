@@ -725,6 +725,10 @@ const server = http.createServer(async (req, res) => {
       if (!scopeCheck.ok) {
         return sendJson(res, scopeCheck.status, { error: scopeCheck.error });
       }
+      // allowed_kinds restriction per key
+      if (!auth.checkAllowedKind(principal, payload.kind)) {
+        return sendJson(res, 403, { error: 'Forbidden: kind "' + payload.kind + '" not allowed for this key' });
+      }
       // B1: bind author to key — overwrite from with key's passport,
       // write authenticated_as and auth_key_id into meta (client-supplied values ignored)
       const isLegacy = principal.keyId === 'legacy-hub';
