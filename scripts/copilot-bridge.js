@@ -14,7 +14,9 @@ const RETRY_DELAYS_MS = [5000, 15000, 30000, 60000]; // pauses between retries
 const MAX_ATTEMPTS = RETRY_DELAYS_MS.length + 1; // initial attempt + 4 retries
 const FETCH_TIMEOUT_MS = 60000;
 
-const TOPIC_RE = /^copilot-[a-z0-9-]+$/;
+const TOPIC_RE = /^[a-z0-9][a-z0-9-]*$/;
+const MAX_TOPIC_LENGTH = 128;
+const FORBIDDEN_TOPIC_PREFIXES = ['memory-'];
 const VALID_KINDS = new Set(['claim', 'critique']);
 const VALID_TOS = new Set(['coordinator', 'all', 'claude', 'gemini', 'deepseek', 'nemotron']);
 
@@ -39,6 +41,15 @@ function parseEnvelope(body) {
 
   // First line must be exactly the marker
   if (lines[0] !== MARKER) {
+    const trimmed = body.trimStart();
+    if (trimmed.startsWith('{')) {
+      return {
+        ok: false,
+        reason: 'No embryo-hub-message marker (looks like JSON; first line must be exactly "embryo-hub-message")',
+        sendNothing: true,
+        warning: true
+      };
+    }
     return { ok: false, reason: 'No embryo-hub-message marker (first line must be exactly "embryo-hub-message")', sendNothing: true };
   }
 
@@ -94,8 +105,14 @@ function parseEnvelope(body) {
   }
 
   // Validate topic
+  if (envelope.topic.length > MAX_TOPIC_LENGTH) {
+    return { ok: false, reason: `Invalid topic ${JSON.stringify(envelope.topic)}: exceeds ${MAX_TOPIC_LENGTH} characters`, sendNothing: false };
+  }
   if (!TOPIC_RE.test(envelope.topic)) {
-    return { ok: false, reason: `Invalid topic ${JSON.stringify(envelope.topic)}: must match ^copilot-[a-z0-9-]+$`, sendNothing: false };
+    return { ok: false, reason: `Invalid topic ${JSON.stringify(envelope.topic)}: must match ^[a-z0-9][a-z0-9-]*$`, sendNothing: false };
+  }
+  if (FORBIDDEN_TOPIC_PREFIXES.some(prefix => envelope.topic.startsWith(prefix))) {
+    return { ok: false, reason: `Invalid topic ${JSON.stringify(envelope.topic)}: prefix is forbidden (${FORBIDDEN_TOPIC_PREFIXES.join(', ')})`, sendNothing: false };
   }
 
   // Validate kind
@@ -295,7 +312,11 @@ async function main() {
   if (!parsed.ok) {
     if (parsed.sendNothing) {
       // No marker - nothing to send, run succeeds
-      console.log('No embryo-hub-message marker found; nothing to send.');
+      if (parsed.warning) {
+        console.warn(`WARNING: ${parsed.reason}`);
+      } else {
+        console.log('No embryo-hub-message marker found; nothing to send.');
+      }
       process.exit(0);
     } else {
       fail(parsed.reason);
@@ -363,6 +384,8 @@ module.exports = {
   fail,
   MARKER,
   TOPIC_RE,
+  MAX_TOPIC_LENGTH,
+  FORBIDDEN_TOPIC_PREFIXES,
   VALID_KINDS,
   VALID_TOS
 };

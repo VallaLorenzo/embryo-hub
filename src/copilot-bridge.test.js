@@ -88,10 +88,63 @@ test('parseEnvelope: missing kind', () => {
 });
 
 test('parseEnvelope: invalid topic', () => {
-  const body = 'embryo-hub-message\ntopic: invalid-topic\nkind: claim\n---\ntext';
+  const body = 'embryo-hub-message\ntopic: Invalid-Topic\nkind: claim\n---\ntext';
   const result = parseEnvelope(body);
   assert.strictEqual(result.ok, false);
   assert.ok(/must match/.test(result.reason));
+});
+
+test('parseEnvelope: general topic hub-worker works', () => {
+  const body = 'embryo-hub-message\ntopic: hub-worker\nkind: claim\nparent_id: task-hub-worker-1\n---\ntext';
+  const result = parseEnvelope(body);
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.strictEqual(result.topic, 'hub-worker');
+  assert.strictEqual(result.parent_id, 'task-hub-worker-1');
+});
+
+test('parseEnvelope: leading hyphen topic is rejected', () => {
+  const body = 'embryo-hub-message\ntopic: -bad-topic\nkind: claim\n---\ntext';
+  const result = parseEnvelope(body);
+  assert.strictEqual(result.ok, false);
+  assert.ok(/must match/.test(result.reason));
+});
+
+test('parseEnvelope: underscore in topic is rejected', () => {
+  const body = 'embryo-hub-message\ntopic: bad_topic\nkind: claim\n---\ntext';
+  const result = parseEnvelope(body);
+  assert.strictEqual(result.ok, false);
+  assert.ok(/must match/.test(result.reason));
+});
+
+test('parseEnvelope: forbidden memory-* topic is rejected', () => {
+  const body = 'embryo-hub-message\ntopic: memory-claude\nkind: claim\n---\ntext';
+  const result = parseEnvelope(body);
+  assert.strictEqual(result.ok, false);
+  assert.ok(/forbidden/i.test(result.reason));
+});
+
+test('parseEnvelope: topic exceeding 128 chars is rejected', () => {
+  const longTopic = 'a'.repeat(129);
+  const body = `embryo-hub-message\ntopic: ${longTopic}\nkind: claim\n---\ntext`;
+  const result = parseEnvelope(body);
+  assert.strictEqual(result.ok, false);
+  assert.ok(/exceeds 128/.test(result.reason));
+});
+
+test('parseEnvelope: from field spoofing attempt is rejected', () => {
+  const body = 'embryo-hub-message\ntopic: hub-worker\nkind: claim\nfrom: claude\n---\ntext';
+  const result = parseEnvelope(body);
+  assert.strictEqual(result.ok, false);
+  assert.ok(/Unknown envelope field: from/.test(result.reason));
+});
+
+test('parseEnvelope: JSON comment without marker returns sendNothing=true with warning', () => {
+  const body = '{"topic":"hub-worker","kind":"claim","parent_id":"task-hub-worker-1","body":"hi"}';
+  const result = parseEnvelope(body);
+  assert.strictEqual(result.ok, false);
+  assert.strictEqual(result.sendNothing, true);
+  assert.strictEqual(result.warning, true);
+  assert.ok(/JSON/i.test(result.reason));
 });
 
 test('parseEnvelope: invalid kind', () => {
@@ -842,4 +895,61 @@ ${multiline}`);
   const found = msgs.find(m => m.text === multiline);
   assert.ok(found, 'multiline cyrillic message should exist');
   assert.strictEqual(found.kind, 'claim');
+});
+
+test('e2e: reply to existing non-copilot topic (hub-worker) succeeds', async () => {
+  const createParent = await call(srv, 'POST', '/messages', {
+    auth: 'Bearer legacy-secret',
+    body: {
+      id: 'task-hub-worker-1',
+      topic: 'hub-worker',
+      from: 'coordinator',
+      to: 'all',
+      kind: 'prompt',
+      text: 'Task hub-worker-1'
+    }
+  });
+  assert.strictEqual(createParent.status, 201, JSON.stringify(createParent));
+
+  const { filePath: replyFile, commentId: replyCommentId } = writeEventFile(`embryo-hub-message
+topic: hub-worker
+kind: claim
+to: claude
+parent_id: task-hub-worker-1
+---
+Reply from Copilot in hub-worker`);
+  const { code, stderr } = await runBridgeScript(replyFile);
+  assert.strictEqual(code, 0, `stderr: ${stderr}`);
+
+  const res = await call(srv, 'GET', `/thread/gh-comment-${replyCommentId}`, { auth: COPILOT_AUTH });
+  assert.strictEqual(res.status, 200);
+  const replyNode = res.json.root_to_node[res.json.root_to_node.length - 1];
+  assert.strictEqual(replyNode.topic, 'hub-worker');
+  assert.strictEqual(replyNode.from, 'copilot');
+  assert.strictEqual(replyNode.to, 'claude');
+  assert.strictEqual(replyNode.parent_id, 'task-hub-worker-1');
+  assert.strictEqual(replyNode.meta.published_via, 'github-issue');
+});
+
+test('e2e: reply to hub-worker parent with different topic is rejected', async () => {
+  const { filePath: replyFile } = writeEventFile(`embryo-hub-message
+topic: other-topic
+kind: claim
+parent_id: task-hub-worker-1
+---
+Wrong topic reply`);
+  const { code, stderr } = await runBridgeScript(replyFile);
+  assert.notStrictEqual(code, 0, 'should fail on wrong topic parent');
+  assert.ok(/topic.*!=/.test(stderr));
+});
+
+test('e2e: memory-claude topic is rejected', async () => {
+  const { filePath: file } = writeEventFile(`embryo-hub-message
+topic: memory-claude
+kind: claim
+---
+Should be rejected`);
+  const { code, stderr } = await runBridgeScript(file);
+  assert.notStrictEqual(code, 0, 'should fail on memory-* topic');
+  assert.ok(/forbidden/i.test(stderr));
 });
