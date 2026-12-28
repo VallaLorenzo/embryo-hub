@@ -232,7 +232,9 @@ test('sendMessage: 409 duplicate verified via GET /thread succeeds', async () =>
     }
     if (u.includes('/thread/')) {
       threadCalled = true;
-      return new Response(JSON.stringify({ root_to_node: [], meta: { gh_comment_id: '456' } }), { status: 200, statusText: 'OK' });
+      return new Response(JSON.stringify({
+        root_to_node: [{ id: 'gh-comment-456', meta: { gh_comment_id: '456' } }]
+      }), { status: 200, statusText: 'OK' });
     }
     return new Response(JSON.stringify({}), { status: 404, statusText: 'Not Found' });
   });
@@ -256,22 +258,29 @@ test('sendMessage: 409 duplicate but gh_comment_id mismatch fails', async () => 
       return new Response(JSON.stringify({ error: 'Duplicate id' }), { status: 409, statusText: 'Conflict' });
     }
     if (String(url).includes('/thread/')) {
-      return new Response(JSON.stringify({ meta: { gh_comment_id: 'other-id' } }), { status: 200, statusText: 'OK' });
+      return new Response(JSON.stringify({
+        root_to_node: [{ id: 'gh-comment-other', meta: { gh_comment_id: 'other-id' } }]
+      }), { status: 200, statusText: 'OK' });
     }
     return new Response(JSON.stringify({}), { status: 404 });
   });
 
-  // 409 from POST /messages confirms the message already exists,
-  // regardless of gh_comment_id in /thread response.
-  const result = await bridge.sendMessage({
-    id: 'gh-comment-789',
-    kind: 'claim',
-    text: 't',
-    topic: 'copilot-github-bridge',
-    to: 'coordinator',
-    meta: { gh_comment_id: '789' }
-  });
-  assert.strictEqual(result.ok, true);
+  // 409 from POST /messages but /thread confirms different id -> fail
+  let threw = false;
+  try {
+    await bridge.sendMessage({
+      id: 'gh-comment-789',
+      kind: 'claim',
+      text: 't',
+      topic: 'copilot-github-bridge',
+      to: 'coordinator',
+      meta: { gh_comment_id: '789' }
+    });
+  } catch (e) {
+    threw = true;
+    assert.ok(/thread verification failed/.test(e.message));
+  }
+  assert.ok(threw, 'should have thrown on gh_comment_id mismatch');
 });
 
 test('sendMessage: 400 non-duplicate fails without retry', async () => {

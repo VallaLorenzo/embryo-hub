@@ -8,7 +8,7 @@ jobs:
   bridge:
     if: |
       github.event.issue.number == 1 &&
-      !github.event.pull_request &&
+      !github.event.issue.pull_request &&
       github.event.comment.user.login == 'VallaLorenzo'
     runs-on: ubuntu-latest
     concurrency:

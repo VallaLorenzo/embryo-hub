@@ -238,12 +238,20 @@ async function verifyExisting(messageId) {
     const res = await fetchWithRetry(`${HUB_URL}/thread/${encodeURIComponent(messageId)}`, {
       headers: { 'Authorization': `Bearer ${API_KEY}` }
     });
-    if (res.status === 200) return true;
+    if (res.status !== 200) return false;
+    const data = await res.json();
+    const nodes = data && data.root_to_node;
+    if (!Array.isArray(nodes) || nodes.length === 0) return false;
+    const node = nodes[nodes.length - 1]; // last element is the node itself
+    if (!node || node.id !== messageId) return false;
+    if (node.meta && node.meta.gh_comment_id) {
+      const expected = String(messageId.replace('gh-comment-', ''));
+      if (String(node.meta.gh_comment_id) !== expected) return false;
+    }
+    return true;
   } catch (_) {
-    // /thread may not find the message if the server uses different ID storage,
-    // but the 409 from POST already confirms the duplicate.
+    return false;
   }
-  return true;
 }
 
 async function main() {
