@@ -32,8 +32,9 @@ const DEFAULTS = {
 
 // Настройка безопасности сессий OpenCode: запрещаем ВСЕ инструменты
 // (bash, правку файлов, сеть/webfetch, MCP-инструменты хаба и т. п.).
-// Правило "*" с action=deny — session-level PermissionRuleset (POST /session),
-// применяется к сессии целиком; tools=false в сообщении — добавка для известных имён.
+// Правило "*" с action=deny — session-level PermissionRuleset (POST /session).
+// Само по себе оно MCP не закрывает (проверено на живом OpenCode 1.19.6),
+// поэтому в сообщении tools дополнительно все false: '*', '<server>_*' и hub_*.
 const WORKER_PERMISSION_RULESET = [
   { permission: 'bash', pattern: '*', action: 'deny' },
   { permission: 'edit', pattern: '*', action: 'deny' },
@@ -62,6 +63,16 @@ const WORKER_TOOLS = {
   skill: false,
   lsp: false
 };
+
+// MCP-инструменты хаба в model-facing именах OpenCode: <server>_<hub_tool>.
+// Нужны как явные false-ключи в tools (в дополнение к '*' и <server>_*).
+const HUB_MCP_TOOL_NAMES = [
+  'hub_list_messages',
+  'hub_get_inbox',
+  'hub_get_thread',
+  'hub_post_message',
+  'hub_get_digests'
+];
 
 const WORKER_SYSTEM_PROMPT = [
   'Ты — воркер embryo-hub. Ты получил одну задачу из хаба.',
@@ -856,6 +867,12 @@ function makeOpencodeClient(cfg) {
       if (!res.json || res.json.healthy !== true) throw new Error('OpenCode health check failed');
       return { version: typeof res.json.version === 'string' ? res.json.version : null };
     },
+    async getMcpStatus() {
+      const res = await expectOk('GET', '/mcp', {
+        timeoutMs: Math.min(cfg.opencodeHttpTimeoutMs, 5000)
+      });
+      return res.json;
+    },
     async getConfig() {
       const res = await expectOk('GET', '/config');
       return res.json && typeof res.json === 'object' && !Array.isArray(res.json) ? res.json : {};
@@ -895,18 +912,61 @@ function makeOpencodeClient(cfg) {
   };
 }
 
+// S1: подключённый/настроенный MCP-сервер в OpenCode даёт модели инструменты
+// (в т.ч. hub_*), которые не закрываются permission '*' deny и tools=false по
+// известным именам. Поэтому до захвата задачи требуем GET /mcp без активных
+// серверов (fail-closed: только явно disabled допустим).
+function describeMcpProblem(statuses) {
+  if (!statuses || typeof statuses !== 'object' || Array.isArray(statuses)) {
+    return 'OpenCode GET /mcp returned invalid response; refusing to run (fail-closed)';
+  }
+  const blocked = [];
+  for (const [name, status] of Object.entries(statuses)) {
+    const st = status && typeof status === 'object' && typeof status.status === 'string'
+      ? status.status
+      : 'unknown';
+    if (st === 'disabled') continue;
+    blocked.push(`${name}=${st}`);
+  }
+  if (blocked.length) {
+    return `OpenCode has MCP servers not disabled (${blocked.join(', ')}); refusing to run (fail-closed). Start opencode serve with a clean HOME and an empty working directory without MCP.`;
+  }
+  return null;
+}
+
+// tools=false по статическим именам не закрывает MCP: OpenCode (1.19.6)
+// предлагает модели <server>_<tool>. В tools он понимает '*' и '<server>_*'
+// (проверено на живом OpenCode с MCP), поэтому кроме базовых имён закрываем
+// все инструменты и префиксы серверов из GET /mcp, плюс известные hub_*.
+function buildWorkerTools(mcpServerNames = []) {
+  const tools = { '*': false, ...WORKER_TOOLS };
+  for (const server of Array.isArray(mcpServerNames) ? mcpServerNames : []) {
+    if (typeof server !== 'string' || !server) continue;
+    tools[`${server}_*`] = false;
+    for (const name of HUB_MCP_TOOL_NAMES) tools[`${server}_${name}`] = false;
+  }
+  return tools;
+}
+
 async function prepareOpencode(cfg) {
   const client = makeOpencodeClient(cfg);
   const health = await client.health();
+  const mcpStatus = await client.getMcpStatus();
+  const mcpProblem = describeMcpProblem(mcpStatus);
+  if (mcpProblem) throw new Error(mcpProblem);
+  const mcpServerNames = Object.keys(mcpStatus);
   const ocConfig = await client.getConfig();
-  const model = parseModelConfig(cfg.opencodeModel) || parseModelConfig(ocConfig.model);
-  return { client, version: health.version, model };
+  const explicitModel = parseModelConfig(cfg.opencodeModel);
+  // Если задан OPENCODE_AGENT и модель явно не задана, не подставляем model
+  // из /config поверх модели агента — пусть OpenCode использует модель агента.
+  const model = explicitModel || (cfg.opencodeAgent ? null : parseModelConfig(ocConfig.model));
+  return { client, version: health.version, model, mcpServerNames };
 }
 
 function buildPromptBody(task, oc, cfg) {
   const body = {
     system: WORKER_SYSTEM_PROMPT,
-    tools: WORKER_TOOLS,
+    tools: buildWorkerTools(oc.mcpServerNames),
     parts: [{ type: 'text', text: task.text }]
   };
   if (oc.model) {
@@ -1289,6 +1349,14 @@ async function runCycle(cfg, runtime = {}) {
 const USAGE = [
   'Использование: node scripts/hub-worker.js [--once]',
   '',
+  'Запуск OpenCode: отдельный opencode serve с чистым HOME и пустой рабочей',
+  'папкой (без MCP в конфиге), например:',
+  '  mkdir -p /tmp/hub-worker-home /tmp/hub-worker-work',
+  '  cd /tmp/hub-worker-work && HOME=/tmp/hub-worker-home \\',
+  '    OPENCODE_SERVER_PASSWORD=... opencode serve --hostname 127.0.0.1 --port 4096',
+  'Воркер перед захватом задачи читает GET /mcp и отказывается работать, если',
+  'MCP-сервер не в статусе disabled (fail-closed).',
+  '',
   'Переменные окружения:',
   '  HUB_URL                  (по умолчанию https://embryo-hub.onrender.com)',
   '  HUB_API_KEY              ключ воркера в хабе (обязателен)',
@@ -1296,8 +1364,9 @@ const USAGE = [
   '  TASK_AUTHORS             список паспортов авторов задач через запятую (обязателен для приёма задач)',
   '  OPENCODE_URL             http://127.0.0.1:<port> (обязательно 127.0.0.1)',
   '  OPENCODE_SERVER_PASSWORD пароль opencode serve (обязателен)',
-  '  OPENCODE_MODEL           опционально: provider/model (иначе из GET /config)',
-  '  OPENCODE_AGENT           опционально: имя агента OpenCode',
+  '  OPENCODE_MODEL           опционально: provider/model (иначе из GET /config;',
+  '                           при заданном OPENCODE_AGENT модель из /config не подставляется)',
+  '  OPENCODE_AGENT           опционально: имя агента OpenCode (его модель по умолчанию)',
   '  TASK_TIMEOUT             секунд на задачу (по умолчанию 600)',
   '  RECOVERY_GRACE_MS        запас после meta.deadline перед recovery (по умолчанию 60000)',
   '  OPENCODE_POLL_INTERVAL_MS интервал опроса /session/status (по умолчанию 1000)',
@@ -1371,6 +1440,8 @@ module.exports = {
   WORKER_PERMISSION_RULESET,
   WORKER_TOOLS,
   WORKER_SYSTEM_PROMPT,
+  describeMcpProblem,
+  buildWorkerTools,
   parseList,
   parseModelConfig,
   assertLoopbackUrl,

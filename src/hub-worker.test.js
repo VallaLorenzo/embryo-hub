@@ -132,7 +132,7 @@ function startFakeOpencode(opts = {}) {
     const now = Date.now();
     const info = {
       role: 'assistant',
-      modelID: opts.modelID || 'fake-model',
+      modelID: session.modelID || opts.modelID || 'fake-model',
       providerID: 'opencode',
       cost: 0,
       tokens: zeroTokens(),
@@ -236,6 +236,9 @@ function startFakeOpencode(opts = {}) {
       if (req.method === 'GET' && pathname === '/config') {
         return sendJson(res, 200, { model: opts.configModel === undefined ? 'opencode/fake-model' : opts.configModel });
       }
+      if (req.method === 'GET' && pathname === '/mcp') {
+        return sendJson(res, 200, opts.mcpStatus === undefined ? {} : opts.mcpStatus);
+      }
       if (req.method === 'POST' && pathname === '/session') {
         state.sessions++;
         const id = `ses_test_${++state.sessionSeq}`;
@@ -252,14 +255,19 @@ function startFakeOpencode(opts = {}) {
         state.messages++;
         const session = state.sessionsMap.get(m[1]);
         if (!session) return sendJson(res, 404, { error: 'not found' });
+        let chosenModel = body && body.model ? body.model : null;
+        if (!chosenModel && body && body.agent && opts.agentModel) {
+          chosenModel = { providerID: 'opencode', modelID: opts.agentModel };
+        }
+        if (chosenModel && typeof chosenModel.modelID === 'string') session.modelID = chosenModel.modelID;
         session.messages.push({
           info: {
             id: `msg_user_${state.messages}`,
             sessionID: m[1],
             role: 'user',
             time: { created: Date.now() },
-            agent: 'build',
-            model: body && body.model ? body.model : { providerID: 'opencode', modelID: 'fake-model' }
+            agent: (body && body.agent) || 'build',
+            model: chosenModel || { providerID: 'opencode', modelID: 'fake-model' }
           },
           parts: body && Array.isArray(body.parts) ? body.parts : []
         });
@@ -607,10 +615,43 @@ test('unit: isRecoveryDue ждёт deadline + recoveryGraceMs и умеет fall
   assert.strictEqual(worker.isRecoveryDue({ meta: { deadline: 'not-a-date' } }, cfg, now), false);
 });
 
+test('unit (S1): describeMcpProblem fail-closed и buildWorkerTools запрещает MCP-инструменты', () => {
+  assert.strictEqual(worker.describeMcpProblem({}), null);
+  assert.strictEqual(worker.describeMcpProblem({ off: { status: 'disabled' } }), null);
+  for (const status of ['connected', 'failed', 'needs_auth', 'needs_client_registration']) {
+    const problem = worker.describeMcpProblem({ srv: { status } });
+    assert.ok(problem, `status ${status} must be rejected`);
+    assert.match(problem, /MCP/);
+    assert.match(problem, new RegExp(`srv=${status}`));
+    assert.match(problem, /fail-closed/);
+  }
+  assert.match(worker.describeMcpProblem({ srv: {} }), /srv=unknown/);
+  assert.match(worker.describeMcpProblem([]), /invalid response/);
+  assert.match(worker.describeMcpProblem(null), /invalid response/);
+
+  const empty = worker.buildWorkerTools();
+  assert.strictEqual(empty['*'], false);
+  assert.strictEqual(empty.webfetch, false);
+
+  const tools = worker.buildWorkerTools(['hub', 'probe']);
+  assert.strictEqual(tools['*'], false);
+  assert.strictEqual(tools.bash, false);
+  assert.strictEqual(tools.webfetch, false);
+  assert.strictEqual(tools['hub_*'], false);
+  assert.strictEqual(tools['probe_*'], false);
+  assert.strictEqual(tools.hub_hub_get_inbox, false);
+  assert.strictEqual(tools.hub_hub_post_message, false);
+  assert.strictEqual(tools['probe_*'], false); // прочие серверы закрываются glob-префиксом
+});
+
 // ===================== E2E tests =====================
 
 test('e2e: успех — acc/res, meta, модель из конфига, запрет инструментов в сессии', async () => {
-  const { hub, oc, cleanup } = await setup({ mode: 'success', reply: 'Готовый ответ модели' });
+  const { hub, oc, cleanup } = await setup({
+    mode: 'success',
+    reply: 'Готовый ответ модели',
+    mcpStatus: { hub: { status: 'disabled' } }
+  });
   try {
     const taskId = 'task-ok-1';
     await seedTask(hub, { id: taskId, text: 'Опиши результат' });
@@ -667,6 +708,9 @@ test('e2e: успех — acc/res, meta, модель из конфига, за�
     assert.strictEqual(msgReq.body.tools.bash, false);
     assert.strictEqual(msgReq.body.tools.edit, false);
     assert.strictEqual(msgReq.body.tools.webfetch, false);
+    assert.strictEqual(msgReq.body.tools['*'], false); // закрывает и динамические/MCP-инструменты
+    assert.strictEqual(msgReq.body.tools['hub_*'], false); // префикс сервера из GET /mcp (disabled)
+    assert.strictEqual(msgReq.body.tools.hub_hub_post_message, false); // известное model-facing имя hub MCP
     // Модель не видит ключи/пароль в теле запроса к OpenCode.
     const sent = JSON.stringify(msgReq.body) + JSON.stringify(sessionReq.body);
     assert.ok(!sent.includes('SECRETDEEPSEEK'));
@@ -674,6 +718,64 @@ test('e2e: успех — acc/res, meta, модель из конфига, за�
 
     // В файле pending ничего не осталось.
     assert.deepStrictEqual(readPendingFile(r.stateFile), []);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('e2e (S1): подключённый MCP-сервер — отказ до acc, без сессии и вызова модели', async () => {
+  const { hub, oc, cleanup } = await setup({
+    mode: 'success',
+    mcpStatus: { hub: { status: 'connected' }, disabled_one: { status: 'disabled' } }
+  });
+  try {
+    const taskId = 'task-mcp-refuse';
+    await seedTask(hub, { id: taskId, text: 'Не должна уйти в модель' });
+    const r = await runWorker(hub.url, oc.url);
+    const out = r.stdout + r.stderr;
+    assert.strictEqual(r.code, 1, out);
+    assert.match(out, /MCP/i);
+    assert.match(out, /hub=connected/);
+    assert.match(out, /fail-closed/i);
+    assert.strictEqual(await findClaim(hub, 'acc-' + taskId), null, 'acc must not be posted');
+    assert.strictEqual(await findClaim(hub, 'res-' + taskId), null, 'res must not be posted');
+    assert.deepStrictEqual(await hub.allOwnClaimsFromDeepseek(), [], 'no worker messages expected');
+    assert.ok(oc.requests.some(x => x.method === 'GET' && x.url.split('?')[0] === '/mcp'), 'GET /mcp expected');
+    assert.ok(!oc.requests.some(x => x.method === 'POST' && x.url.split('?')[0] === '/session'), 'no OpenCode session expected');
+    assert.ok(!oc.requests.some(x => /\/prompt_async$/.test(x.url.split('?')[0])), 'no model prompt expected');
+    assert.strictEqual(oc.state.sessions, 0);
+    assert.strictEqual(oc.state.messages, 0);
+    assert.deepStrictEqual(readPendingFile(r.stateFile), []);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('e2e: OPENCODE_AGENT без OPENCODE_MODEL не подставляет модель из /config', async () => {
+  const { hub, oc, cleanup } = await setup({
+    mode: 'success',
+    reply: 'Ответ модели агента',
+    configModel: 'opencode/config-model',
+    agentModel: 'agent-model'
+  });
+  try {
+    const taskId = 'task-agent-model';
+    await seedTask(hub, { id: taskId, text: 'Проверь модель агента' });
+    const r = await runWorker(hub.url, oc.url, {
+      OPENCODE_AGENT: 'worker-agent',
+      OPENCODE_MODEL: ''
+    });
+    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
+    const msgReq = oc.requests.find(x => x.method === 'POST' && /\/prompt_async$/.test(x.url.split('?')[0]));
+    assert.ok(msgReq, 'POST /session/:id/prompt_async expected');
+    assert.strictEqual(msgReq.body.agent, 'worker-agent');
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(msgReq.body, 'model'), false,
+      'model из /config не должен подставляться поверх модели агента');
+    const res = await findClaim(hub, 'res-' + taskId);
+    assert.ok(res);
+    assert.strictEqual(res.meta.outcome, 'ok');
+    assert.strictEqual(res.meta.model, 'agent-model');
+    assert.match(res.text, /Ответ модели агента/);
   } finally {
     await cleanup();
   }
