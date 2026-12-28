@@ -838,6 +838,58 @@ test('e2e B2б: 409 на acc занят чужим автором — свой f
   }
 });
 
+test('e2e R1: два экземпляра параллельно с разными stateFile — один вызов модели и один res', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'slow-success', delayMs: 150, reply: 'ровно один ответ' });
+  try {
+    const taskId = 'task-r1-race-1';
+    await seedTask(hub, { id: taskId });
+    const mkCfg = name => worker.loadConfig({
+      HUB_URL: hub.url,
+      HUB_API_KEY: KEY_DEEPSEEK,
+      WORKER_AGENT: 'deepseek',
+      TASK_AUTHORS: 'claude',
+      OPENCODE_URL: oc.url,
+      OPENCODE_SERVER_PASSWORD: OC_PASSWORD,
+      OPENCODE_MODEL: 'opencode/fake-model',
+      TASK_TIMEOUT_MS: '5000',
+      HUB_RETRY_DELAYS_MS: '5,5',
+      HUB_HTTP_TIMEOUT_MS: '2000',
+      OPENCODE_HTTP_TIMEOUT_MS: '2000',
+      OPENCODE_POLL_INTERVAL_MS: '20',
+      WORKER_STATE_FILE: path.join(TMP, `state-r1-${name}-${Date.now()}.json`)
+    });
+    const cfg1 = mkCfg('a');
+    const cfg2 = mkCfg('b');
+    const logs1 = [];
+    const logs2 = [];
+    const [s1, s2] = await Promise.all([
+      worker.runCycle(cfg1, { log: (...a) => logs1.push(a.join(' ')) }),
+      worker.runCycle(cfg2, { log: (...a) => logs2.push(a.join(' ')) })
+    ]);
+    const processed = [s1, s2].filter(s => s.processed === 1);
+    assert.strictEqual(processed.length, 1, 'exactly one instance must process the task');
+    assert.strictEqual(processed[0].outcome, 'ok');
+    assert.strictEqual(oc.state.sessions, 1, 'only one OpenCode session may be created');
+    assert.strictEqual(oc.state.messages, 1, 'model must be called exactly once');
+
+    const own = (await hub.messages(KEY_DEEPSEEK, { from: 'deepseek' }))
+      .filter(m => m.from === 'deepseek' && m.parent_id === taskId);
+    const accs = own.filter(m => m.meta && m.meta.stage === 'accepted');
+    const ress = own.filter(m => m.meta && m.meta.stage === 'result');
+    assert.strictEqual(accs.length, 1, 'only one acc must exist');
+    assert.strictEqual(ress.length, 1, 'only one res must exist');
+    assert.strictEqual(accs[0].id, 'acc-' + taskId);
+    assert.strictEqual(ress[0].id, 'res-' + taskId);
+    assert.strictEqual(ress[0].meta.outcome, 'ok');
+    assert.match(ress[0].text, /ровно один ответ/);
+    assert.ok([...logs1, ...logs2].some(l => /taken/i.test(l)), 'losing instance must log taken');
+    assert.deepStrictEqual(worker.loadPending(cfg1.stateFile), []);
+    assert.deepStrictEqual(worker.loadPending(cfg2.stateFile), []);
+  } finally {
+    await cleanup();
+  }
+});
+
 test('e2e: чужой автор и prompt без meta.task игнорируются', async () => {
   const { hub, oc, cleanup } = await setup({ mode: 'success' });
   try {

@@ -539,7 +539,9 @@ function makeFallbackId(baseId) {
 }
 
 // POST /messages с проверкой владения при дубле. Свой дубль (from + stage +
-// nonce) считается доставленным; чужой id — публикуем под запасным id.
+// nonce) считается доставленным; acc того же агента с другим nonce — taken
+// (задачу взял другой экземпляр); чужой id (другой from/stage) — публикуем
+// под запасным id.
 async function postOwnedMessage(cfg, message, { stage, log } = {}) {
   const expectedStage = stage || (message.meta && message.meta.stage);
   const expectedNonce = message.meta && message.meta.nonce;
@@ -569,6 +571,25 @@ async function postOwnedMessage(cfg, message, { stage, log } = {}) {
     }
     if (isOwnExistingMessage(existing, cfg, expectedStage, expectedNonce)) {
       return { ok: true, alreadyThere: true, duplicate: true, message: current };
+    }
+    const existingMeta = existing && existing.meta && typeof existing.meta === 'object' ? existing.meta : {};
+    // R1: acc c тем же from и stage=accepted, но другим nonce — это захват
+    // другим экземпляром (с другим state-файлом/машиной), а не чужой id:
+    // задачу не берём и запасной id не публикуем.
+    if (expectedStage === 'accepted' && existing && existing.from === cfg.agent &&
+        existingMeta.stage === 'accepted') {
+      if (log) {
+        log(`id ${current.id} is already accepted by another instance (nonce mismatch); task ${current.parent_id} taken`);
+      }
+      return {
+        ok: false,
+        taken: true,
+        duplicate: true,
+        status: 409,
+        error: `already accepted by another instance (nonce mismatch)`,
+        message: current,
+        existing
+      };
     }
     if (log) {
       const owner = existing && existing.from ? existing.from : 'unknown';
@@ -996,6 +1017,10 @@ async function executeAcceptedTask(cfg, task, oc, acceptedThisRun, log) {
 
   const acceptRes = await postOwnedMessage(cfg, baseAcc, { stage: 'accepted', log });
   if (!acceptRes.ok) {
+    if (acceptRes.taken) {
+      log(`task ${task.id} already taken by another instance (${acceptRes.error}); skipped`);
+      return { status: 'taken' };
+    }
     log(`accept ${task.id} rejected: ${acceptRes.status != null ? `HTTP ${acceptRes.status}: ` : ''}${acceptRes.error}`);
     return { status: 'accept-failed', error: acceptRes.error };
   }
