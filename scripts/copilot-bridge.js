@@ -244,10 +244,12 @@ async function verifyExisting(messageId) {
     if (!Array.isArray(nodes) || nodes.length === 0) return false;
     const node = nodes[nodes.length - 1]; // last element is the node itself
     if (!node || node.id !== messageId) return false;
-    if (node.meta && node.meta.gh_comment_id) {
-      const expected = String(messageId.replace('gh-comment-', ''));
-      if (String(node.meta.gh_comment_id) !== expected) return false;
-    }
+    // Ownership check: the message must belong to the copilot key
+    if (node.from !== 'copilot') return false;
+    // meta.gh_comment_id must match our comment id
+    if (!node.meta || !node.meta.gh_comment_id) return false;
+    const expected = String(messageId.replace('gh-comment-', ''));
+    if (String(node.meta.gh_comment_id) !== expected) return false;
     return true;
   } catch (_) {
     return false;

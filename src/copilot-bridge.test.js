@@ -233,7 +233,7 @@ test('sendMessage: 409 duplicate verified via GET /thread succeeds', async () =>
     if (u.includes('/thread/')) {
       threadCalled = true;
       return new Response(JSON.stringify({
-        root_to_node: [{ id: 'gh-comment-456', meta: { gh_comment_id: '456' } }]
+        root_to_node: [{ id: 'gh-comment-456', from: 'copilot', meta: { gh_comment_id: '456' } }]
       }), { status: 200, statusText: 'OK' });
     }
     return new Response(JSON.stringify({}), { status: 404, statusText: 'Not Found' });
@@ -252,20 +252,20 @@ test('sendMessage: 409 duplicate verified via GET /thread succeeds', async () =>
   assert.ok(threadCalled, 'GET /thread should be called for 409 dedup');
 });
 
-test('sendMessage: 409 duplicate but gh_comment_id mismatch fails', async () => {
+test('sendMessage: 409 duplicate with wrong from fails', async () => {
   setFetch(async (url) => {
-    if (String(url).includes('/messages')) {
+    const u = String(url);
+    if (u.endsWith('/messages')) {
       return new Response(JSON.stringify({ error: 'Duplicate id' }), { status: 409, statusText: 'Conflict' });
     }
-    if (String(url).includes('/thread/')) {
+    if (u.includes('/thread/')) {
       return new Response(JSON.stringify({
-        root_to_node: [{ id: 'gh-comment-other', meta: { gh_comment_id: 'other-id' } }]
+        root_to_node: [{ id: 'gh-comment-789', from: 'claude', meta: { gh_comment_id: '789' } }]
       }), { status: 200, statusText: 'OK' });
     }
     return new Response(JSON.stringify({}), { status: 404 });
   });
 
-  // 409 from POST /messages but /thread confirms different id -> fail
   let threw = false;
   try {
     await bridge.sendMessage({
@@ -280,7 +280,38 @@ test('sendMessage: 409 duplicate but gh_comment_id mismatch fails', async () => 
     threw = true;
     assert.ok(/thread verification failed/.test(e.message));
   }
-  assert.ok(threw, 'should have thrown on gh_comment_id mismatch');
+  assert.ok(threw, 'should fail on wrong from');
+});
+
+test('sendMessage: 409 duplicate without meta.gh_comment_id fails', async () => {
+  setFetch(async (url) => {
+    const u = String(url);
+    if (u.endsWith('/messages')) {
+      return new Response(JSON.stringify({ error: 'Duplicate id' }), { status: 409, statusText: 'Conflict' });
+    }
+    if (u.includes('/thread/')) {
+      return new Response(JSON.stringify({
+        root_to_node: [{ id: 'gh-comment-999', from: 'copilot' }]
+      }), { status: 200, statusText: 'OK' });
+    }
+    return new Response(JSON.stringify({}), { status: 404 });
+  });
+
+  let threw = false;
+  try {
+    await bridge.sendMessage({
+      id: 'gh-comment-999',
+      kind: 'claim',
+      text: 't',
+      topic: 'copilot-github-bridge',
+      to: 'coordinator',
+      meta: {}
+    });
+  } catch (e) {
+    threw = true;
+    assert.ok(/thread verification failed/.test(e.message));
+  }
+  assert.ok(threw, 'should fail without meta.gh_comment_id');
 });
 
 test('sendMessage: 400 non-duplicate fails without retry', async () => {
