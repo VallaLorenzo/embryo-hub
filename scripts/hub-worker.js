@@ -11,12 +11,19 @@ const crypto = require('node:crypto');
 
 const MAX_TEXT_CHARS = 8000;
 
+// Признаки лимита провайдера. Слово exceeded само по себе слишком широкое
+// (например, «context length exceeded» — это ошибка, а не лимит free tier),
+// поэтому используем только явные формулировки.
+const LIMIT_TEXT_RE = /free[_\s-]?tier|free usage|usage limit|quota|rate[_\s-]?limit|too many requests|limit reached/i;
+
 const DEFAULTS = {
   hubUrl: 'https://embryo-hub.onrender.com',
   agent: 'deepseek',
   opencodeUrl: 'http://127.0.0.1:4096',
   pollIntervalSec: 60,
   taskTimeoutMs: 10 * 60 * 1000,
+  recoveryGraceMs: 60000,
+  opencodePollIntervalMs: 1000,
   hubHttpTimeoutMs: 60000,
   hubRetryDelaysMs: [5000, 15000, 30000, 60000],
   opencodeHttpTimeoutMs: 15000,
@@ -126,6 +133,26 @@ function loadConfig(env = process.env) {
     throw new Error('TASK_TIMEOUT/TASK_TIMEOUT_MS must be a positive number');
   }
 
+  let recoveryGraceMs = DEFAULTS.recoveryGraceMs;
+  if (env.RECOVERY_GRACE_MS !== undefined && env.RECOVERY_GRACE_MS !== '') {
+    recoveryGraceMs = Number(env.RECOVERY_GRACE_MS);
+  } else if (env.RECOVERY_GRACE !== undefined && env.RECOVERY_GRACE !== '') {
+    recoveryGraceMs = Number(env.RECOVERY_GRACE) * 1000;
+  }
+  if (!Number.isFinite(recoveryGraceMs) || recoveryGraceMs < 0) {
+    throw new Error('RECOVERY_GRACE/RECOVERY_GRACE_MS must be a non-negative number');
+  }
+
+  let opencodePollIntervalMs = DEFAULTS.opencodePollIntervalMs;
+  if (env.OPENCODE_POLL_INTERVAL_MS !== undefined && env.OPENCODE_POLL_INTERVAL_MS !== '') {
+    opencodePollIntervalMs = Number(env.OPENCODE_POLL_INTERVAL_MS);
+  } else if (env.OPENCODE_POLL_INTERVAL !== undefined && env.OPENCODE_POLL_INTERVAL !== '') {
+    opencodePollIntervalMs = Number(env.OPENCODE_POLL_INTERVAL) * 1000;
+  }
+  if (!Number.isFinite(opencodePollIntervalMs) || opencodePollIntervalMs <= 0) {
+    throw new Error('OPENCODE_POLL_INTERVAL/OPENCODE_POLL_INTERVAL_MS must be a positive number');
+  }
+
   let pollIntervalMs;
   if (env.POLL_INTERVAL_MS !== undefined && env.POLL_INTERVAL_MS !== '') {
     pollIntervalMs = Number(env.POLL_INTERVAL_MS);
@@ -169,6 +196,12 @@ function loadConfig(env = process.env) {
   const stateFile = env.WORKER_STATE_FILE
     ? path.resolve(String(env.WORKER_STATE_FILE))
     : DEFAULTS.stateFile;
+  const lockFile = env.WORKER_LOCK_FILE
+    ? path.resolve(String(env.WORKER_LOCK_FILE))
+    : stateFile + '.lock';
+  const deadFile = env.WORKER_DEAD_FILE
+    ? path.resolve(String(env.WORKER_DEAD_FILE))
+    : stateFile + '.dead';
 
   return {
     hubUrl,
@@ -180,11 +213,15 @@ function loadConfig(env = process.env) {
     opencodeModel,
     opencodeAgent,
     taskTimeoutMs,
+    recoveryGraceMs,
+    opencodePollIntervalMs,
     pollIntervalMs,
     hubHttpTimeoutMs,
     hubRetryDelaysMs,
     opencodeHttpTimeoutMs,
     stateFile,
+    lockFile,
+    deadFile,
     maxTextChars: MAX_TEXT_CHARS
   };
 }
@@ -293,13 +330,35 @@ function extractAttempts(parts) {
 function isLimitSignal(error, httpStatus) {
   if (httpStatus === 429 || httpStatus === 402) return true;
   if (!error || typeof error !== 'object') return false;
-  if (error.name === 'MessageOutputLengthError' || error.name === 'ContextOverflowError') return true;
+  // MessageOutputLengthError и ContextOverflowError — ошибки ответа/контекста,
+  // а не лимит провайдера (M2).
+  if (error.name === 'MessageOutputLengthError' || error.name === 'ContextOverflowError') return false;
   const data = error.data || {};
   if (data.statusCode === 429 || data.statusCode === 402) return true;
   const hay = [data.message, data.responseBody, JSON.stringify(data.metadata || {})]
     .filter(Boolean)
     .join(' ');
-  return /free[_\s-]?tier|free usage|usage limit|quota|rate[_\s-]?limit|too many requests|limit reached|exceeded/i.test(hay);
+  return LIMIT_TEXT_RE.test(hay);
+}
+
+function isLimitStatus(status) {
+  if (!status || status.type !== 'retry') return false;
+  const fields = [status.message];
+  if (status.action && typeof status.action === 'object') {
+    fields.push(status.action.reason, status.action.provider, status.action.title, status.action.message, status.action.label);
+  }
+  const hay = fields.filter(v => typeof v === 'string' && v).join(' ');
+  return !!hay && LIMIT_TEXT_RE.test(hay);
+}
+
+function describeLimitStatus(status) {
+  if (!status || typeof status !== 'object') return 'лимит провайдера';
+  const action = status.action && typeof status.action === 'object' ? status.action : {};
+  const parts = [];
+  for (const v of [status.message, action.title, action.message, action.reason]) {
+    if (typeof v === 'string' && v.trim() && !parts.includes(v.trim())) parts.push(v.trim());
+  }
+  return parts.length ? parts.join('; ') : 'лимит провайдера';
 }
 
 function classifyOpencodeResponse(resp, { maxTextChars = MAX_TEXT_CHARS } = {}) {
@@ -315,7 +374,7 @@ function classifyOpencodeResponse(resp, { maxTextChars = MAX_TEXT_CHARS } = {}) 
   }
   if (status < 200 || status >= 300) {
     const body = snippet(resp.text || (resp.json && (resp.json.error || resp.json.message)) || '', 500);
-    if (/free[_\s-]?tier|free usage|usage limit|quota|rate[_\s-]?limit|limit reached/i.test(body)) {
+    if (LIMIT_TEXT_RE.test(body)) {
       return { outcome: 'limit', text: truncateText(`Лимит OpenCode (HTTP ${status}): ${body}`, maxTextChars) };
     }
     return { outcome: 'error', text: truncateText(`Ошибка OpenCode (HTTP ${status}): ${body || 'пустой ответ'}`, maxTextChars) };
@@ -439,6 +498,177 @@ async function hubPostMessage(cfg, message) {
   return { ok: false, duplicate: false, status: res.status, error: hubErrorText(res) };
 }
 
+async function hubGetThread(cfg, id) {
+  const res = await hubRequest(cfg, 'GET', `/thread/${encodeURIComponent(id)}`);
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    const err = new Error(`GET /thread/${id} ${res.status}: ${hubErrorText(res)}`);
+    err.status = res.status;
+    throw err;
+  }
+  return res.json && typeof res.json === 'object' ? res.json : null;
+}
+
+function findMessageInThread(thread, id) {
+  if (!thread || typeof thread !== 'object') return null;
+  const lists = [thread.root_to_node, thread.replies];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    const found = list.find(m => m && m.id === id);
+    if (found) return found;
+  }
+  return null;
+}
+
+// «Свой» дубль определяется не только статусом duplicate, но и содержимым
+// существующего сообщения: from, stage и nonce из meta (B2).
+function isOwnExistingMessage(existing, cfg, expectedStage, expectedNonce) {
+  if (!existing || typeof existing !== 'object') return false;
+  if (existing.from !== cfg.agent) return false;
+  const meta = existing.meta && typeof existing.meta === 'object' ? existing.meta : {};
+  if (meta.stage !== expectedStage) return false;
+  if (expectedNonce === undefined || expectedNonce === null) return false;
+  return meta.nonce === expectedNonce;
+}
+
+function makeFallbackId(baseId) {
+  const suffix = '-' + crypto.randomBytes(4).toString('hex');
+  const maxBase = 64 - suffix.length;
+  const base = String(baseId).slice(0, Math.max(0, maxBase));
+  return base + suffix;
+}
+
+// POST /messages с проверкой владения при дубле. Свой дубль (from + stage +
+// nonce) считается доставленным; чужой id — публикуем под запасным id.
+async function postOwnedMessage(cfg, message, { stage, log } = {}) {
+  const expectedStage = stage || (message.meta && message.meta.stage);
+  const expectedNonce = message.meta && message.meta.nonce;
+  let current = message;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    let res;
+    try {
+      res = await hubPostMessage(cfg, current);
+    } catch (err) {
+      return { ok: false, network: true, status: null, error: formatError(err), message: current };
+    }
+    if (res.ok) return { ok: true, alreadyThere: false, message: current, response: res.message };
+    if (!res.duplicate) {
+      return { ok: false, duplicate: false, status: res.status, error: res.error, message: current };
+    }
+    let existing = null;
+    try {
+      existing = findMessageInThread(await hubGetThread(cfg, current.id), current.id);
+    } catch (err) {
+      return {
+        ok: false,
+        duplicate: true,
+        status: res.status,
+        error: `duplicate id ${current.id}, thread lookup failed: ${formatError(err)}`,
+        message: current
+      };
+    }
+    if (isOwnExistingMessage(existing, cfg, expectedStage, expectedNonce)) {
+      return { ok: true, alreadyThere: true, duplicate: true, message: current };
+    }
+    if (log) {
+      const owner = existing && existing.from ? existing.from : 'unknown';
+      log(`id ${current.id} is a foreign duplicate (from=${owner}); publishing under fallback id`);
+    }
+    current = { ...current, id: makeFallbackId(current.id) };
+  }
+  return {
+    ok: false,
+    duplicate: true,
+    status: 409,
+    error: `could not publish ${message.id}: fallback ids also conflicted`,
+    message: current
+  };
+}
+
+function isRecoveryDue(acc, cfg, now = Date.now()) {
+  const meta = acc && acc.meta && typeof acc.meta === 'object' ? acc.meta : {};
+  const deadlineMs = typeof meta.deadline === 'string' ? Date.parse(meta.deadline) : NaN;
+  if (Number.isFinite(deadlineMs)) {
+    return now >= deadlineMs + cfg.recoveryGraceMs;
+  }
+  const createdMs = acc && typeof acc.created_at === 'string' ? Date.parse(acc.created_at) : NaN;
+  if (Number.isFinite(createdMs)) {
+    return now >= createdMs + cfg.taskTimeoutMs + cfg.recoveryGraceMs;
+  }
+  return false;
+}
+
+// ===== Lock / dead-letter helpers =====
+
+function lockPathFor(cfg) {
+  return cfg.lockFile || (cfg.stateFile + '.lock');
+}
+
+function readLockFile(file) {
+  try {
+    const raw = fs.readFileSync(file, 'utf8').trim();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') return parsed;
+    const pid = Number(raw);
+    return Number.isFinite(pid) ? { pid } : null;
+  } catch {
+    return null;
+  }
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err && err.code === 'EPERM';
+  }
+}
+
+function acquireLock(cfg) {
+  const file = lockPathFor(cfg);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const token = crypto.randomBytes(8).toString('hex');
+  const payload = JSON.stringify({
+    pid: process.pid,
+    token,
+    hostname: os.hostname(),
+    started_at: new Date().toISOString()
+  }) + '\n';
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const fd = fs.openSync(file, 'wx', 0o600);
+      try { fs.writeFileSync(fd, payload, 'utf8'); } finally { fs.closeSync(fd); }
+      return {
+        acquired: true,
+        file,
+        token,
+        release() { releaseLock(file, token); }
+      };
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') throw err;
+      const existing = readLockFile(file);
+      const stale = !existing || !isPidAlive(Number(existing.pid));
+      if (stale) {
+        try { fs.unlinkSync(file); } catch { /* race with another process */ }
+        continue;
+      }
+      return { acquired: false, file, holder: existing };
+    }
+  }
+  return { acquired: false, file, holder: readLockFile(file) };
+}
+
+function releaseLock(file, token) {
+  const existing = readLockFile(file);
+  if (existing && existing.token === token) {
+    try { fs.unlinkSync(file); } catch { /* best effort */ }
+  }
+}
+
 // ===== Pending outcomes (файл вне репозитория) =====
 
 function loadPending(stateFile) {
@@ -474,51 +704,96 @@ function addPending(stateFile, message) {
   return pending;
 }
 
-async function deliverOutcome(cfg, message, log) {
+function loadDead(deadFile) {
+  let raw;
   try {
-    const res = await hubPostMessage(cfg, message);
-    if (res.ok) return { delivered: true, duplicate: false };
-    if (res.duplicate) return { delivered: true, duplicate: true };
-    addPending(cfg.stateFile, message);
-    if (log) log(`outcome ${message.id} not delivered (HTTP ${res.status}: ${res.error}); saved to pending`);
-    return { delivered: false, savedPending: true, status: res.status, error: res.error };
+    raw = fs.readFileSync(deadFile, 'utf8');
   } catch (err) {
-    addPending(cfg.stateFile, message);
-    if (log) log(`outcome ${message.id} not delivered (${formatError(err)}); saved to pending`);
-    return { delivered: false, savedPending: true, error: formatError(err) };
+    if (err.code === 'ENOENT') return [];
+    throw err;
   }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(e => e && typeof e === 'object');
+  } catch {
+    return [];
+  }
+}
+
+function addDead(deadFile, message, status, error) {
+  const dead = loadDead(deadFile);
+  dead.push({
+    rejected_at: new Date().toISOString(),
+    status: status == null ? null : status,
+    error: error || null,
+    message
+  });
+  savePending(deadFile, dead);
+  return dead;
+}
+
+function isPermanentRejection(status) {
+  return Number.isInteger(status) && status >= 400 && status < 500 &&
+    status !== 408 && status !== 429;
+}
+
+async function deliverOutcome(cfg, message, log) {
+  const r = await postOwnedMessage(cfg, message, { stage: 'result', log });
+  if (r.ok) {
+    return { delivered: true, duplicate: !!r.alreadyThere, message: r.message };
+  }
+  const toSave = r.message || message;
+  addPending(cfg.stateFile, toSave);
+  if (log) {
+    const reason = r.status != null ? `HTTP ${r.status}: ${r.error}` : r.error;
+    log(`outcome ${msgId(toSave)} not delivered (${reason}); saved to pending`);
+  }
+  return { delivered: false, savedPending: true, status: r.status, error: r.error, message: toSave };
+}
+
+function msgId(m) {
+  return m && typeof m.id === 'string' ? m.id : '?';
 }
 
 async function flushPending(cfg, log) {
   const pending = loadPending(cfg.stateFile);
-  if (!pending.length) return { delivered: 0, remaining: 0 };
+  if (!pending.length) return { delivered: 0, remaining: 0, dead: 0 };
   let delivered = 0;
-  let i = 0;
-  for (; i < pending.length; i++) {
+  let dead = 0;
+  let changed = false;
+  const remaining = [];
+
+  for (let i = 0; i < pending.length; i++) {
     const msg = pending[i];
-    let result;
-    try {
-      result = await hubPostMessage(cfg, msg);
-    } catch (err) {
-      if (log) log(`pending ${msg.id} still undelivered: ${formatError(err)}`);
-      break;
-    }
-    if (result.ok || result.duplicate) {
+    const r = await postOwnedMessage(cfg, msg, {
+      stage: msg && msg.meta && msg.meta.stage,
+      log
+    });
+    if (r.ok) {
       delivered++;
       continue;
     }
-    if (result.status >= 500 || result.status === 429) {
-      if (log) log(`pending ${msg.id} still undelivered: HTTP ${result.status}`);
-      break;
+    if (isPermanentRejection(r.status)) {
+      addDead(cfg.deadFile, r.message || msg, r.status, r.error);
+      dead++;
+      changed = true;
+      if (log) log(`pending ${msgId(msg)} rejected permanently (HTTP ${r.status}: ${r.error}); moved to dead file`);
+      continue;
     }
-    // Постоянная ошибка (например, 400/401): не теряем, оставляем в файле и
-    // останавливаем очередь до следующего цикла.
-    if (log) log(`pending ${msg.id} rejected: HTTP ${result.status}: ${result.error}`);
+    // Временная ошибка/сеть: оставляем это и все следующие сообщения до
+    // следующего цикла; если id уже сменился на запасной, сохраняем его.
+    const kept = r.message || msg;
+    if (kept.id !== msg.id) changed = true;
+    remaining.push(kept, ...pending.slice(i + 1));
+    if (log) {
+      const reason = r.status != null ? `HTTP ${r.status}: ${r.error}` : r.error;
+      log(`pending ${msgId(msg)} still undelivered: ${reason}`);
+    }
     break;
   }
-  const remaining = pending.slice(i);
-  if (remaining.length !== pending.length) savePending(cfg.stateFile, remaining);
-  return { delivered, remaining: remaining.length };
+  if (changed || remaining.length !== pending.length) savePending(cfg.stateFile, remaining);
+  return { delivered, remaining: remaining.length, dead };
 }
 
 // ===== OpenCode client (V1 HTTP API) =====
@@ -575,8 +850,17 @@ function makeOpencodeClient(cfg) {
       }
       return res.json;
     },
-    async sendMessage(sessionId, body, timeoutMs) {
-      return request('POST', `/session/${encodeURIComponent(sessionId)}/message`, { body, timeoutMs });
+    async promptAsync(sessionId, body) {
+      return expectOk('POST', `/session/${encodeURIComponent(sessionId)}/prompt_async`, {
+        body,
+        timeoutMs: cfg.opencodeHttpTimeoutMs
+      });
+    },
+    async getStatus() {
+      const res = await expectOk('GET', '/session/status', {
+        timeoutMs: Math.min(cfg.opencodeHttpTimeoutMs, 5000)
+      });
+      return res.json && typeof res.json === 'object' && !Array.isArray(res.json) ? res.json : {};
     },
     async abort(sessionId) {
       return request('POST', `/session/${encodeURIComponent(sessionId)}/abort`, { timeoutMs: Math.min(cfg.opencodeHttpTimeoutMs, 5000) });
@@ -623,13 +907,14 @@ function findLastAssistant(messages) {
     const m = messages[i];
     if (m && m.info && m.info.role === 'assistant') return m;
   }
-  return messages.length ? messages[messages.length - 1] : null;
+  return null;
 }
 
 function buildResultMeta(outcome, fields) {
   return {
     stage: 'result',
     outcome,
+    nonce: fields.nonce === undefined ? null : fields.nonce,
     model: fields.model === undefined ? null : fields.model,
     opencode_version: fields.opencode_version === undefined ? null : fields.opencode_version,
     started_at: fields.started_at === undefined ? null : fields.started_at,
@@ -640,10 +925,65 @@ function buildResultMeta(outcome, fields) {
   };
 }
 
+function isAssistantFinal(assistant, status) {
+  if (!assistant || !assistant.info) return false;
+  const info = assistant.info;
+  if (info.error) return true;
+  if (info.finish) return true;
+  if (info.time && info.time.completed) return true;
+  if (status && status.type === 'idle') return true;
+  return false;
+}
+
+// Асинхронная отправка prompt_async + опрос /session/status и сообщений.
+// Не держит один HTTP-запрос дольше TASK_TIMEOUT (обход 300-секундного лимита
+// fetch на ожидание заголовков) и замечает retry/free_tier_limit по status.
+async function waitForPrompt(cfg, client, sessionId, body, deadlineMs) {
+  try {
+    await client.promptAsync(sessionId, body);
+  } catch (err) {
+    return { kind: 'send-error', err };
+  }
+  let sawActivity = false;
+  let messages = [];
+  while (true) {
+    if (Date.now() >= deadlineMs) return { kind: 'timeout', messages };
+    let statusMap;
+    try {
+      statusMap = await client.getStatus();
+    } catch (err) {
+      return { kind: 'poll-error', err, messages };
+    }
+    const status = statusMap && typeof statusMap === 'object' ? statusMap[sessionId] : null;
+    if (status && (status.type === 'busy' || status.type === 'retry')) sawActivity = true;
+    if (isLimitStatus(status)) {
+      return { kind: 'limit-status', status, messages };
+    }
+    try {
+      messages = await client.getMessages(sessionId);
+    } catch (err) {
+      return { kind: 'poll-error', err, messages };
+    }
+    const assistant = findLastAssistant(messages);
+    if (assistant) sawActivity = true;
+    if (Array.isArray(messages) && messages.some(m => m && m.info && m.info.role === 'user')) sawActivity = true;
+    if (assistant && isAssistantFinal(assistant, status)) {
+      return { kind: 'result', resp: { status: 200, json: assistant }, status, messages };
+    }
+    if (status && status.type === 'idle' && sawActivity && !assistant) {
+      return { kind: 'no-assistant', status, messages };
+    }
+    const remaining = deadlineMs - Date.now();
+    if (remaining <= 0) return { kind: 'timeout', messages };
+    await sleep(Math.min(cfg.opencodePollIntervalMs, remaining));
+  }
+}
+
 async function executeAcceptedTask(cfg, task, oc, acceptedThisRun, log) {
   const acceptedAtMs = Date.now();
   const deadlineIso = new Date(acceptedAtMs + cfg.taskTimeoutMs).toISOString();
-  const acc = {
+  const nonce = crypto.randomBytes(12).toString('hex');
+  const baseAcc = {
     id: replyId('acc-', task.id),
     parent_id: task.id,
     topic: task.topic || 'general',
@@ -651,27 +991,18 @@ async function executeAcceptedTask(cfg, task, oc, acceptedThisRun, log) {
     to: task.from,
     kind: 'claim',
     text: `Принято: задача ${task.id}. Дедлайн: ${deadlineIso}.`,
-    meta: { stage: 'accepted', deadline: deadlineIso }
+    meta: { stage: 'accepted', deadline: deadlineIso, nonce }
   };
 
-  let accRes;
-  try {
-    accRes = await hubPostMessage(cfg, acc);
-  } catch (err) {
-    log(`accept ${task.id} failed: ${formatError(err)}`);
-    return { status: 'accept-failed', error: formatError(err) };
+  const acceptRes = await postOwnedMessage(cfg, baseAcc, { stage: 'accepted', log });
+  if (!acceptRes.ok) {
+    log(`accept ${task.id} rejected: ${acceptRes.status != null ? `HTTP ${acceptRes.status}: ` : ''}${acceptRes.error}`);
+    return { status: 'accept-failed', error: acceptRes.error };
   }
-  if (!accRes.ok) {
-    if (accRes.duplicate) {
-      log(`task ${task.id} already taken (duplicate ${acc.id}); skipped`);
-      return { status: 'taken' };
-    }
-    log(`accept ${task.id} rejected: HTTP ${accRes.status}: ${accRes.error}`);
-    return { status: 'accept-failed', error: accRes.error };
-  }
+  const acc = acceptRes.message || baseAcc;
   acceptedThisRun.add(task.id);
   const startedAt = new Date().toISOString();
-  log(`accepted ${task.id}; session starting`);
+  log(`accepted ${task.id}${acc.id !== baseAcc.id ? ` (fallback id ${acc.id})` : ''}; session starting`);
 
   let session;
   try {
@@ -688,6 +1019,7 @@ async function executeAcceptedTask(cfg, task, oc, acceptedThisRun, log) {
       kind: 'claim',
       text,
       meta: buildResultMeta('error', {
+        nonce,
         model: null,
         opencode_version: oc.version,
         started_at: startedAt,
@@ -701,18 +1033,15 @@ async function executeAcceptedTask(cfg, task, oc, acceptedThisRun, log) {
     return { status: 'done', outcome: 'error', delivered: delivery.delivered };
   }
 
-  let resp = null;
-  let timedOut = false;
-  let sendErr = null;
-  const remainingMs = acceptedAtMs + cfg.taskTimeoutMs - Date.now();
-  if (remainingMs <= 0) {
-    timedOut = true;
+  const deadlineMs = acceptedAtMs + cfg.taskTimeoutMs;
+  let waitResult;
+  if (Date.now() >= deadlineMs) {
+    waitResult = { kind: 'timeout', messages: [] };
   } else {
     try {
-      resp = await oc.client.sendMessage(session.id, buildPromptBody(task, oc, cfg), remainingMs);
+      waitResult = await waitForPrompt(cfg, oc.client, session.id, buildPromptBody(task, oc, cfg), deadlineMs);
     } catch (err) {
-      if (err && (err.timedOut || err.code === 'ETIMEDOUT')) timedOut = true;
-      else sendErr = err;
+      waitResult = { kind: 'send-error', err };
     }
   }
   const finishedAt = new Date().toISOString();
@@ -724,16 +1053,20 @@ async function executeAcceptedTask(cfg, task, oc, acceptedThisRun, log) {
   let tokens = null;
   let cost = null;
 
-  if (timedOut) {
+  const fillFromAssistant = (partial) => {
+    if (!partial || !partial.info) return false;
+    model = pickModelFromInfo(partial.info, oc, cfg);
+    tokens = partial.info.tokens && typeof partial.info.tokens === 'object' && !Array.isArray(partial.info.tokens) ? partial.info.tokens : null;
+    cost = typeof partial.info.cost === 'number' ? partial.info.cost : null;
+    attempts = extractAttempts(partial.parts);
+    return true;
+  };
+
+  if (waitResult.kind === 'timeout') {
     try { await oc.client.abort(session.id); } catch { /* best effort */ }
     let partial = null;
     try { partial = findLastAssistant(await oc.client.getMessages(session.id)); } catch { /* best effort */ }
-    if (partial && partial.info) {
-      model = pickModelFromInfo(partial.info, oc, cfg);
-      tokens = partial.info.tokens && typeof partial.info.tokens === 'object' ? partial.info.tokens : null;
-      cost = typeof partial.info.cost === 'number' ? partial.info.cost : null;
-      attempts = extractAttempts(partial.parts);
-    } else {
+    if (!fillFromAssistant(partial)) {
       model = pickModelFromInfo(null, oc, cfg);
       attempts = 1;
     }
@@ -742,13 +1075,31 @@ async function executeAcceptedTask(cfg, task, oc, acceptedThisRun, log) {
     const partialText = partial && partial.parts ? extractText(partial.parts) : '';
     if (partialText) text += `\nЧастичный ответ:\n${partialText}`;
     text = truncateText(text, cfg.maxTextChars);
-  } else if (sendErr) {
+  } else if (waitResult.kind === 'limit-status') {
+    try { await oc.client.abort(session.id); } catch { /* best effort */ }
+    let partial = null;
+    try { partial = findLastAssistant(await oc.client.getMessages(session.id)); } catch { /* best effort */ }
+    if (!fillFromAssistant(partial)) {
+      model = pickModelFromInfo(null, oc, cfg);
+      const stAttempt = waitResult.status && Number(waitResult.status.attempt);
+      attempts = Number.isFinite(stAttempt) ? stAttempt + 1 : 1;
+    }
+    outcome = 'limit';
+    text = truncateText(`Лимит модели: ${describeLimitStatus(waitResult.status)}`, cfg.maxTextChars);
+  } else if (waitResult.kind === 'send-error' || waitResult.kind === 'poll-error') {
     try { await oc.client.abort(session.id); } catch { /* best effort */ }
     outcome = 'error';
     model = pickModelFromInfo(null, oc, cfg);
     attempts = 1;
-    text = truncateText(`Ошибка OpenCode: ${formatError(sendErr)}`, cfg.maxTextChars);
-  } else {
+    const prefix = waitResult.kind === 'send-error' ? 'Ошибка OpenCode' : 'Ошибка опроса OpenCode';
+    text = truncateText(`${prefix}: ${formatError(waitResult.err)}`, cfg.maxTextChars);
+  } else if (waitResult.kind === 'no-assistant') {
+    outcome = 'error';
+    model = pickModelFromInfo(null, oc, cfg);
+    attempts = 1;
+    text = 'Пустой ответ модели';
+  } else if (waitResult.kind === 'result') {
+    const resp = waitResult.resp;
     const info = resp.json && resp.json.info && typeof resp.json.info === 'object' ? resp.json.info : {};
     const parts = resp.json && Array.isArray(resp.json.parts) ? resp.json.parts : [];
     const classified = classifyOpencodeResponse(resp, { maxTextChars: cfg.maxTextChars });
@@ -761,6 +1112,11 @@ async function executeAcceptedTask(cfg, task, oc, acceptedThisRun, log) {
     cost = typeof info.cost === 'number' ? info.cost : null;
     // Если ответ не распарсился как сообщение и текста нет — модельного вызова могло не быть.
     if ((resp.status < 200 || resp.status >= 300) && attempts === 1 && parts.length === 0) attempts = 1;
+  } else {
+    outcome = 'error';
+    model = pickModelFromInfo(null, oc, cfg);
+    attempts = 1;
+    text = 'Ошибка OpenCode: неизвестное состояние ожидания';
   }
 
   if (!text || !String(text).trim()) text = 'Пустой ответ модели';
@@ -774,6 +1130,7 @@ async function executeAcceptedTask(cfg, task, oc, acceptedThisRun, log) {
     kind: 'claim',
     text: truncateText(text, cfg.maxTextChars),
     meta: buildResultMeta(outcome, {
+      nonce,
       model,
       opencode_version: oc.version,
       started_at: startedAt,
@@ -826,10 +1183,13 @@ async function runCycle(cfg, runtime = {}) {
   }
   const pendingIds = new Set(loadPending(cfg.stateFile).map(m => m.id));
 
-  // 3. Перезапуск: свои принятые задачи без исхода получают outcome=error.
+  // 3. Перезапуск: свои принятые задачи без исхода получают outcome=error,
+  // но только после meta.deadline + запас (живой первый процесс может ещё работать).
+  const nowMs = Date.now();
   for (const [taskId, acc] of accByTask) {
     if (resTaskIds.has(taskId)) continue;
     if (acceptedThisRun.has(taskId)) continue;
+    if (!isRecoveryDue(acc, cfg, nowMs)) continue;
     const resId = replyId('res-', taskId);
     if (pendingIds.has(resId)) continue;
     const now = new Date().toISOString();
@@ -842,6 +1202,7 @@ async function runCycle(cfg, runtime = {}) {
       kind: 'claim',
       text: `Задача ${taskId} была принята ранее (${acc.created_at || 'время принятия неизвестно'}), но исход отсутствует: воркер перезапущен. Повторно задача не выполняется; outcome=error.`,
       meta: buildResultMeta('error', {
+        nonce: crypto.randomBytes(12).toString('hex'),
         model: null,
         opencode_version: null,
         started_at: null,
@@ -913,8 +1274,12 @@ const USAGE = [
   '  OPENCODE_MODEL           опционально: provider/model (иначе из GET /config)',
   '  OPENCODE_AGENT           опционально: имя агента OpenCode',
   '  TASK_TIMEOUT             секунд на задачу (по умолчанию 600)',
+  '  RECOVERY_GRACE_MS        запас после meta.deadline перед recovery (по умолчанию 60000)',
+  '  OPENCODE_POLL_INTERVAL_MS интервал опроса /session/status (по умолчанию 1000)',
   '  POLL_INTERVAL            секунд между опросами в цикле (по умолчанию 60)',
-  '  WORKER_STATE_FILE        файл очереди недоставленных исходов вне репозитория'
+  '  WORKER_STATE_FILE        файл очереди недоставленных исходов вне репозитория',
+  '  WORKER_LOCK_FILE         lock-файл второго экземпляра (по умолчанию <state>.lock)',
+  '  WORKER_DEAD_FILE         файл отклонённых исходов (по умолчанию <state>.dead)'
 ].join('\n');
 
 async function main(argv = process.argv.slice(2)) {
@@ -934,22 +1299,45 @@ async function main(argv = process.argv.slice(2)) {
   const log = defaultLog;
   const acceptedThisRun = new Set();
 
-  if (once) {
-    const res = await runCycle(cfg, { log, acceptedThisRun });
-    let pendingLeft = 0;
-    try { pendingLeft = loadPending(cfg.stateFile).length; } catch { /* ignore */ }
-    if (res.hubError || res.opencodeError || res.acceptError || pendingLeft > 0) return 1;
-    return 0;
+  const lock = acquireLock(cfg);
+  if (!lock.acquired) {
+    const pid = lock.holder && lock.holder.pid ? ` (pid ${lock.holder.pid})` : '';
+    console.error(`[hub-worker] another hub-worker is already running${pid}; lock ${lock.file}`);
+    return 1;
   }
-
-  log(`loop start: agent=${cfg.agent} poll=${cfg.pollIntervalMs}ms taskTimeout=${cfg.taskTimeoutMs}ms`);
-  while (true) {
-    try {
-      await runCycle(cfg, { log, acceptedThisRun });
-    } catch (err) {
-      log('cycle error:', formatError(err));
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    try { lock.release(); } catch { /* best effort */ }
+  };
+  const onSignal = () => { release(); process.exit(0); };
+  process.once('exit', release);
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+  try {
+    if (once) {
+      const res = await runCycle(cfg, { log, acceptedThisRun });
+      let pendingLeft = 0;
+      try { pendingLeft = loadPending(cfg.stateFile).length; } catch { /* ignore */ }
+      if (res.hubError || res.opencodeError || res.acceptError || pendingLeft > 0) return 1;
+      return 0;
     }
-    await sleep(cfg.pollIntervalMs);
+
+    log(`loop start: agent=${cfg.agent} poll=${cfg.pollIntervalMs}ms taskTimeout=${cfg.taskTimeoutMs}ms`);
+    while (true) {
+      try {
+        await runCycle(cfg, { log, acceptedThisRun });
+      } catch (err) {
+        log('cycle error:', formatError(err));
+      }
+      await sleep(cfg.pollIntervalMs);
+    }
+  } finally {
+    release();
+    process.removeListener('exit', release);
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
   }
 }
 
@@ -970,12 +1358,22 @@ module.exports = {
   extractText,
   extractAttempts,
   isLimitSignal,
+  isLimitStatus,
   classifyOpencodeResponse,
   loadPending,
   savePending,
   addPending,
+  loadDead,
+  addDead,
+  acquireLock,
+  releaseLock,
+  isRecoveryDue,
   hubGetMessages,
+  hubGetThread,
   hubPostMessage,
+  postOwnedMessage,
+  flushPending,
+  deliverOutcome,
   runCycle
 };
 

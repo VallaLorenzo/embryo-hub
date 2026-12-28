@@ -122,10 +122,96 @@ function startFakeOpencode(opts = {}) {
     sessions: 0,
     messages: 0,
     sessionSeq: 0,
-    hung: []
+    sessionsMap: new Map(),
+    timers: []
   };
   const requests = [];
   const expectedAuth = 'Basic ' + Buffer.from(`opencode:${opts.password || OC_PASSWORD}`).toString('base64');
+
+  function addAssistant(session, overrides, parts) {
+    const now = Date.now();
+    const info = {
+      role: 'assistant',
+      modelID: opts.modelID || 'fake-model',
+      providerID: 'opencode',
+      cost: 0,
+      tokens: zeroTokens(),
+      time: { created: now, completed: now },
+      finish: 'stop',
+      ...overrides
+    };
+    session.messages.push({ info, parts: Array.isArray(parts) ? parts : [] });
+  }
+
+  function applyMode(session, mode) {
+    const now = Date.now();
+    if (mode === 'slow-success') {
+      session.status = { type: 'busy' };
+      const delay = Math.max(1, Number(opts.delayMs) || 200);
+      const timer = setTimeout(() => {
+        if (session.aborted) return;
+        addAssistant(session, {
+          cost: 0.002,
+          tokens: { total: 20, input: 12, output: 8, reasoning: 0, cache: { read: 0, write: 0 } }
+        }, [{ type: 'text', text: opts.reply || 'готово' }]);
+        session.status = { type: 'idle' };
+      }, delay);
+      state.timers.push(timer);
+      return;
+    }
+    if (mode === 'hang') {
+      session.status = { type: 'busy' };
+      return;
+    }
+    if (mode === 'limit-retry') {
+      session.status = {
+        type: 'retry',
+        attempt: 1,
+        next: now + 1000,
+        message: 'Free usage exceeded: free_tier_limit',
+        action: {
+          reason: 'free_tier_limit',
+          provider: 'opencode',
+          title: 'Free usage exceeded',
+          message: 'Free usage exceeded: free_tier_limit',
+          label: 'Free usage exceeded'
+        }
+      };
+      return;
+    }
+    if (mode === 'limit') {
+      addAssistant(session, {
+        error: { name: 'APIError', data: { message: 'Free usage exceeded: free_tier_limit', statusCode: 429, isRetryable: false } }
+      }, []);
+      session.status = { type: 'idle' };
+      return;
+    }
+    if (mode === 'limit-output') {
+      addAssistant(session, { error: { name: 'MessageOutputLengthError', data: {} } }, []);
+      session.status = { type: 'idle' };
+      return;
+    }
+    if (mode === 'context-overflow') {
+      addAssistant(session, { error: { name: 'ContextOverflowError', data: { message: 'context too long' } } }, []);
+      session.status = { type: 'idle' };
+      return;
+    }
+    if (mode === 'error') {
+      addAssistant(session, { error: { name: 'UnknownError', data: { message: 'boom' } } }, []);
+      session.status = { type: 'idle' };
+      return;
+    }
+    if (mode === 'empty') {
+      addAssistant(session, { cost: 0.001 }, []);
+      session.status = { type: 'idle' };
+      return;
+    }
+    addAssistant(session, {
+      cost: 0.002,
+      tokens: { total: 20, input: 12, output: 8, reasoning: 0, cache: { read: 0, write: 0 } }
+    }, [{ type: 'text', text: opts.reply || 'готово' }]);
+    session.status = { type: 'idle' };
+  }
 
   const server = http.createServer((req, res) => {
     const chunks = [];
@@ -152,88 +238,52 @@ function startFakeOpencode(opts = {}) {
       }
       if (req.method === 'POST' && pathname === '/session') {
         state.sessions++;
-        return sendJson(res, 200, { id: `ses_test_${++state.sessionSeq}` });
+        const id = `ses_test_${++state.sessionSeq}`;
+        state.sessionsMap.set(id, { id, status: { type: 'idle' }, messages: [], aborted: false });
+        return sendJson(res, 200, { id });
       }
-      let m = pathname.match(/^\/session\/([^/]+)\/message$/);
+      if (req.method === 'GET' && pathname === '/session/status') {
+        const map = {};
+        for (const [sid, session] of state.sessionsMap) map[sid] = session.status;
+        return sendJson(res, 200, map);
+      }
+      let m = pathname.match(/^\/session\/([^/]+)\/prompt_async$/);
       if (req.method === 'POST' && m) {
         state.messages++;
-        const mode = state.mode;
-        if (mode === 'hang') {
-          state.hung.push({ sessionId: m[1], res });
-          return;
-        }
-        if (mode === 'http429') {
-          return sendJson(res, 429, { error: 'Too Many Requests: free usage exceeded' });
-        }
-        if (mode === 'limit') {
-          return sendJson(res, 200, {
-            info: {
-              role: 'assistant', modelID: 'fake-model', providerID: 'opencode', cost: 0,
-              tokens: zeroTokens(), time: { created: Date.now() },
-              error: {
-                name: 'APIError',
-                data: { message: 'Free usage exceeded: free_tier_limit', statusCode: 429, isRetryable: false }
-              }
-            },
-            parts: []
-          });
-        }
-        if (mode === 'limit-output') {
-          return sendJson(res, 200, {
-            info: {
-              role: 'assistant', modelID: 'fake-model', providerID: 'opencode', cost: 0,
-              tokens: zeroTokens(), time: { created: Date.now() },
-              error: { name: 'MessageOutputLengthError', data: {} }
-            },
-            parts: []
-          });
-        }
-        if (mode === 'error') {
-          return sendJson(res, 200, {
-            info: {
-              role: 'assistant', modelID: 'fake-model', providerID: 'opencode', cost: 0,
-              tokens: zeroTokens(), time: { created: Date.now() },
-              error: { name: 'UnknownError', data: { message: 'boom' } }
-            },
-            parts: []
-          });
-        }
-        if (mode === 'empty') {
-          return sendJson(res, 200, {
-            info: {
-              role: 'assistant', modelID: 'fake-model', providerID: 'opencode', cost: 0.001,
-              tokens: zeroTokens(), time: { created: Date.now() }, finish: 'stop'
-            },
-            parts: []
-          });
-        }
-        return sendJson(res, 200, {
+        const session = state.sessionsMap.get(m[1]);
+        if (!session) return sendJson(res, 404, { error: 'not found' });
+        session.messages.push({
           info: {
-            role: 'assistant',
-            modelID: opts.modelID || 'fake-model',
-            providerID: 'opencode',
-            cost: 0.002,
-            tokens: { total: 20, input: 12, output: 8, reasoning: 0, cache: { read: 0, write: 0 } },
+            id: `msg_user_${state.messages}`,
+            sessionID: m[1],
+            role: 'user',
             time: { created: Date.now() },
-            finish: 'stop'
+            agent: 'build',
+            model: body && body.model ? body.model : { providerID: 'opencode', modelID: 'fake-model' }
           },
-          parts: [{ type: 'text', text: opts.reply || 'готово' }]
+          parts: body && Array.isArray(body.parts) ? body.parts : []
         });
+        applyMode(session, state.mode);
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      if (req.method === 'GET' && /^\/session\/[^/]+\/message$/.test(pathname)) {
+        const sid = pathname.split('/')[2];
+        const session = state.sessionsMap.get(sid);
+        if (!session) return sendJson(res, 404, { error: 'not found' });
+        return sendJson(res, 200, session.messages);
       }
       m = pathname.match(/^\/session\/([^/]+)\/abort$/);
       if (req.method === 'POST' && m) {
         state.aborts++;
         state.abortedSessions.push(m[1]);
-        const idx = state.hung.findIndex(x => x.sessionId === m[1]);
-        if (idx >= 0) {
-          const { res: hungRes } = state.hung.splice(idx, 1)[0];
-          try { hungRes.destroy(); } catch { /* ignore */ }
+        const session = state.sessionsMap.get(m[1]);
+        if (session) {
+          session.aborted = true;
+          session.status = { type: 'idle' };
         }
         return sendJson(res, 200, true);
-      }
-      m = pathname.match(/^\/session\/([^/]+)\/message$/);
-      if (req.method === 'GET' && m) {
-        return sendJson(res, 200, opts.messagesAfterAbort || []);
       }
       return sendJson(res, 404, { error: 'not found' });
     });
@@ -248,7 +298,7 @@ function startFakeOpencode(opts = {}) {
         requests,
         state,
         stop: () => new Promise(done => {
-          for (const h of state.hung) { try { h.res.destroy(); } catch { /* ignore */ } }
+          for (const t of state.timers) clearTimeout(t);
           server.close(() => done());
           if (server.closeAllConnections) server.closeAllConnections();
         })
@@ -258,7 +308,7 @@ function startFakeOpencode(opts = {}) {
 }
 
 function startProxy(targetPort) {
-  const state = { failOutcomePosts: true, failAll: false, calls: [] };
+  const state = { failOutcomePosts: true, failAll: false, failFirstAccResponse: false, rejectIds: new Set(), calls: [] };
   const server = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', c => chunks.push(c));
@@ -271,10 +321,15 @@ function startProxy(targetPort) {
       if (state.failAll) {
         return sendJson(res, 503, { error: 'hub unavailable (proxy)' });
       }
+      if (state.rejectIds && parsed && typeof parsed.id === 'string' && state.rejectIds.has(parsed.id)) {
+        return sendJson(res, 400, { error: 'rejected by proxy' });
+      }
       if (state.failOutcomePosts && req.method === 'POST' && pathname === '/messages' &&
           parsed && typeof parsed.id === 'string' && parsed.id.startsWith('res-')) {
         return sendJson(res, 503, { error: 'hub unavailable for outcome (proxy)' });
       }
+      const failAccResponse = state.failFirstAccResponse && req.method === 'POST' && pathname === '/messages' &&
+        parsed && typeof parsed.id === 'string' && parsed.id.startsWith('acc-');
       const headers = { ...req.headers };
       delete headers.host;
       headers.host = `127.0.0.1:${targetPort}`;
@@ -282,6 +337,12 @@ function startProxy(targetPort) {
       const up = http.request({
         host: '127.0.0.1', port: targetPort, path: req.url, method: req.method, headers
       }, upRes => {
+        if (failAccResponse) {
+          state.failFirstAccResponse = false;
+          upRes.resume();
+          upRes.on('end', () => sendJson(res, 503, { error: 'acc response lost (proxy)' }));
+          return;
+        }
         res.writeHead(upRes.statusCode, upRes.headers);
         upRes.pipe(res);
       });
@@ -379,7 +440,7 @@ async function findClaim(hub, id) {
 
 function requiredResultMeta(m) {
   assert.ok(m && m.meta, 'result meta missing');
-  for (const key of ['stage', 'outcome', 'model', 'opencode_version', 'started_at', 'finished_at', 'attempts', 'tokens', 'cost']) {
+  for (const key of ['stage', 'outcome', 'nonce', 'model', 'opencode_version', 'started_at', 'finished_at', 'attempts', 'tokens', 'cost']) {
     assert.ok(Object.prototype.hasOwnProperty.call(m.meta, key), `meta.${key} missing`);
   }
   assert.strictEqual(m.meta.stage, 'result');
@@ -479,13 +540,27 @@ test('unit: classifyOpencodeResponse distinguishes ok/limit/error/empty', () => 
     status: 200,
     json: { info: { role: 'assistant', error: { name: 'MessageOutputLengthError', data: {} } }, parts: [] }
   };
-  assert.strictEqual(worker.classifyOpencodeResponse(limitOutput).outcome, 'limit');
+  assert.strictEqual(worker.classifyOpencodeResponse(limitOutput).outcome, 'error');
 
   const contextOverflow = {
     status: 200,
     json: { info: { role: 'assistant', error: { name: 'ContextOverflowError', data: { message: 'context too long' } } }, parts: [] }
   };
-  assert.strictEqual(worker.classifyOpencodeResponse(contextOverflow).outcome, 'limit');
+  assert.strictEqual(worker.classifyOpencodeResponse(contextOverflow).outcome, 'error');
+
+  // M3: голое слово exceeded (без признака лимита) — не лимит.
+  const exceededButNotLimit = {
+    status: 200,
+    json: { info: { role: 'assistant', error: { name: 'UnknownError', data: { message: 'context window exceeded' } } }, parts: [] }
+  };
+  assert.strictEqual(worker.classifyOpencodeResponse(exceededButNotLimit).outcome, 'error');
+
+  // B4: SessionStatus retry с free_tier_limit.
+  assert.strictEqual(worker.isLimitStatus({ type: 'retry', message: 'Free usage exceeded: free_tier_limit' }), true);
+  assert.strictEqual(worker.isLimitStatus({ type: 'retry', message: 'provider retry', action: { reason: 'free_tier_limit' } }), true);
+  assert.strictEqual(worker.isLimitStatus({ type: 'retry', message: 'overloaded', action: { reason: 'overloaded' } }), false);
+  assert.strictEqual(worker.isLimitStatus({ type: 'busy' }), false);
+  assert.strictEqual(worker.isLimitStatus({ type: 'idle' }), false);
 
   const errResp = {
     status: 200,
@@ -517,6 +592,19 @@ test('unit: classifyOpencodeResponse distinguishes ok/limit/error/empty', () => 
     }
   };
   assert.strictEqual(worker.classifyOpencodeResponse(retryLimit).outcome, 'limit');
+});
+
+test('unit: isRecoveryDue ждёт deadline + recoveryGraceMs и умеет fallback created_at', () => {
+  const cfg = { taskTimeoutMs: 1000, recoveryGraceMs: 5000 };
+  const now = Date.parse('2026-12-28T10:00:10.000Z');
+  const iso = ms => new Date(ms).toISOString();
+  assert.strictEqual(worker.isRecoveryDue({ meta: { deadline: iso(now - 4000) } }, cfg, now), false);
+  assert.strictEqual(worker.isRecoveryDue({ meta: { deadline: iso(now - 5000) } }, cfg, now), true);
+  assert.strictEqual(worker.isRecoveryDue({ meta: { deadline: iso(now - 6000) } }, cfg, now), true);
+  assert.strictEqual(worker.isRecoveryDue({ created_at: iso(now - 4000) }, cfg, now), false);
+  assert.strictEqual(worker.isRecoveryDue({ created_at: iso(now - 6000) }, cfg, now), true);
+  assert.strictEqual(worker.isRecoveryDue({}, cfg, now), false);
+  assert.strictEqual(worker.isRecoveryDue({ meta: { deadline: 'not-a-date' } }, cfg, now), false);
 });
 
 // ===================== E2E tests =====================
@@ -569,8 +657,10 @@ test('e2e: успех — acc/res, meta, модель из конфига, за�
       assert.ok(rules.some(r => r.permission === perm && r.action === 'deny'), `deny rule for ${perm}`);
     }
 
-    const msgReq = oc.requests.find(x => x.method === 'POST' && /\/message$/.test(x.url.split('?')[0]));
-    assert.ok(msgReq, 'POST /session/:id/message expected');
+    const msgReq = oc.requests.find(x => x.method === 'POST' && /\/prompt_async$/.test(x.url.split('?')[0]));
+    assert.ok(msgReq, 'POST /session/:id/prompt_async expected');
+    assert.ok(acc.meta.nonce, 'acc meta.nonce expected');
+    assert.ok(res.meta.nonce, 'res meta.nonce expected');
     assert.deepStrictEqual(msgReq.body.model, { providerID: 'opencode', modelID: 'fake-model' }); // из GET /config
     assert.strictEqual(msgReq.body.parts[0].text, 'Опиши результат');
     assert.ok(msgReq.body.system.includes('данные'));
@@ -607,7 +697,7 @@ test('e2e: лимит модели — outcome=limit', async () => {
   }
 });
 
-test('e2e: лимит по длине ответа (MessageOutputLengthError) — outcome=limit', async () => {
+test('e2e: MessageOutputLengthError — outcome=error, не limit (M2)', async () => {
   const { hub, oc, cleanup } = await setup({ mode: 'limit-output' });
   try {
     const taskId = 'task-limit-2';
@@ -616,8 +706,24 @@ test('e2e: лимит по длине ответа (MessageOutputLengthError) �
     assert.strictEqual(r.code, 0, r.stdout + r.stderr);
     const res = await findClaim(hub, 'res-' + taskId);
     assert.ok(res);
-    assert.strictEqual(res.meta.outcome, 'limit');
-    assert.match(res.text, /MessageOutputLengthError|Лимит/);
+    assert.strictEqual(res.meta.outcome, 'error');
+    assert.match(res.text, /MessageOutputLengthError|Ошибка модели/);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('e2e: ContextOverflowError — outcome=error, не limit (M2)', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'context-overflow' });
+  try {
+    const taskId = 'task-limit-3';
+    await seedTask(hub, { id: taskId });
+    const r = await runWorker(hub.url, oc.url);
+    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
+    const res = await findClaim(hub, 'res-' + taskId);
+    assert.ok(res);
+    assert.strictEqual(res.meta.outcome, 'error');
+    assert.match(res.text, /ContextOverflowError|Ошибка модели/);
   } finally {
     await cleanup();
   }
@@ -692,28 +798,41 @@ test('e2e: длинный текст ответа обрезается до 8000
   }
 });
 
-test('e2e: повторный захват (409 duplicate) — задача пропущена, исход не пишется', async () => {
-  const { hub, oc, cleanup } = await setup({ mode: 'success' });
+test('e2e B2б: 409 на acc занят чужим автором — свой fallback acc и выполнение задачи', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'success', reply: 'выполнено после чужого acc' });
   try {
-    const taskId = 'task-dup-1';
+    const taskId = 'task-dup-acc-1';
     await seedTask(hub, { id: taskId });
-    // Другой воркер (mallory) уже взял задачу.
-    const acc = await hub.post(KEY_MALLORY, {
+    // Другой участник (mallory) занял детерминированный id acc-<task>.
+    const foreignAcc = await hub.post(KEY_MALLORY, {
       id: 'acc-' + taskId,
       parent_id: taskId,
       topic: 'hub-worker',
       to: 'claude',
       kind: 'claim',
       text: 'взято другим',
-      meta: { stage: 'accepted', deadline: new Date(Date.now() + 600000).toISOString() }
+      meta: { stage: 'accepted', deadline: new Date(Date.now() + 600000).toISOString(), nonce: 'foreign-nonce' }
     });
-    assert.strictEqual(acc.status, 201, acc.text);
+    assert.strictEqual(foreignAcc.status, 201, foreignAcc.text);
 
     const r = await runWorker(hub.url, oc.url);
     assert.strictEqual(r.code, 0, r.stdout + r.stderr);
-    assert.strictEqual(await findClaim(hub, 'res-' + taskId), null, 'no res must be posted by non-owner');
-    assert.strictEqual(oc.state.messages, 0, 'model must not be called');
-    assert.ok(!oc.requests.some(x => x.method === 'POST' && x.url.split('?')[0] === '/session'));
+    const claims = await hub.allOwnClaimsFromDeepseek();
+    const ownAcc = claims.filter(m => m.parent_id === taskId && m.meta && m.meta.stage === 'accepted');
+    const ownRes = claims.filter(m => m.parent_id === taskId && m.meta && m.meta.stage === 'result');
+    assert.strictEqual(ownAcc.length, 1, 'worker must publish its own acc under fallback id');
+    assert.notStrictEqual(ownAcc[0].id, 'acc-' + taskId);
+    assert.ok(ownAcc[0].id.startsWith('acc-'));
+    assert.ok(ownAcc[0].meta.nonce && ownAcc[0].meta.nonce !== 'foreign-nonce');
+    assert.strictEqual(ownRes.length, 1);
+    assert.strictEqual(ownRes[0].meta.outcome, 'ok');
+    assert.match(ownRes[0].text, /выполнено после чужого acc/);
+    assert.strictEqual(oc.state.messages, 1, 'model must execute the task after taking fallback id');
+    // Чужое сообщение не изменено.
+    const allMallory = await hub.messages(KEY_MALLORY, { from: 'mallory' });
+    const stillForeign = allMallory.find(m => m.id === 'acc-' + taskId);
+    assert.strictEqual(stillForeign.from, 'mallory');
+    assert.strictEqual(stillForeign.text, 'взято другим');
   } finally {
     await cleanup();
   }
@@ -752,7 +871,7 @@ test('e2e: перезапуск — своя взятая задача без и
       to: 'claude',
       kind: 'claim',
       text: 'принято до перезапуска',
-      meta: { stage: 'accepted', deadline: new Date(Date.now() + 600000).toISOString() }
+      meta: { stage: 'accepted', deadline: new Date(Date.now() - 120000).toISOString() }
     });
     assert.strictEqual(acc.status, 201, acc.text);
 
@@ -769,6 +888,251 @@ test('e2e: перезапуск — своя взятая задача без и
     assert.strictEqual(oc.state.messages, 0, 'task must not be re-executed');
     assert.ok(!oc.requests.some(x => x.method === 'POST' && x.url.split('?')[0] === '/session'));
   } finally {
+    await cleanup();
+  }
+});
+
+test('e2e B1: своя acc с будущим deadline+grace не восстанавливается и не выполняется', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'success' });
+  try {
+    const taskId = 'task-future-acc-1';
+    await seedTask(hub, { id: taskId });
+    const acc = await hub.post(KEY_DEEPSEEK, {
+      id: 'acc-' + taskId,
+      parent_id: taskId,
+      topic: 'hub-worker',
+      to: 'claude',
+      kind: 'claim',
+      text: 'принято, дедлайн в будущем',
+      meta: { stage: 'accepted', deadline: new Date(Date.now() + 600000).toISOString(), nonce: 'own-future' }
+    });
+    assert.strictEqual(acc.status, 201, acc.text);
+
+    const r = await runWorker(hub.url, oc.url);
+    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
+    assert.strictEqual(await findClaim(hub, 'res-' + taskId), null, 'must not recover before deadline+grace');
+    assert.strictEqual(oc.state.messages, 0);
+    assert.ok(!oc.requests.some(x => x.method === 'POST' && x.url.split('?')[0] === '/session'));
+    assert.strictEqual(fs.existsSync(r.stateFile + '.lock'), false, 'lock must be released');
+  } finally {
+    await cleanup();
+  }
+});
+
+test('e2e B1: второй экземпляр worker не стартует при занятом lock', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'slow-success', delayMs: 1200, reply: 'первый экземпляр' });
+  let first;
+  try {
+    const taskId = 'task-lock-1';
+    await seedTask(hub, { id: taskId });
+    const stateFile = path.join(TMP, `state-lock-${Date.now()}.json`);
+    const lockFile = stateFile + '.lock';
+    first = spawnWorker(hub.url, oc.url, {
+      WORKER_STATE_FILE: stateFile,
+      OPENCODE_POLL_INTERVAL_MS: '20'
+    });
+    const deadline = Date.now() + 3000;
+    while (!fs.existsSync(lockFile) && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 20));
+    }
+    assert.ok(fs.existsSync(lockFile), 'first worker must hold lock');
+
+    const r2 = await runWorker(hub.url, oc.url, {
+      WORKER_STATE_FILE: stateFile,
+      OPENCODE_POLL_INTERVAL_MS: '20'
+    });
+    assert.strictEqual(r2.code, 1, 'second worker must refuse to start\n' + r2.stdout + r2.stderr);
+    assert.match(r2.stdout + r2.stderr, /already running|lock/i);
+
+    const r1 = await first.done;
+    assert.strictEqual(r1.code, 0, r1.stdout + r1.stderr);
+    assert.strictEqual(oc.state.sessions, 1, 'only first worker may create a session');
+    assert.strictEqual(oc.state.messages, 1, 'only first worker may call model');
+    const res = await findClaim(hub, 'res-' + taskId);
+    assert.ok(res);
+    assert.strictEqual(res.meta.outcome, 'ok');
+    assert.match(res.text, /первый экземпляр/);
+    assert.strictEqual(fs.existsSync(lockFile), false, 'lock must be removed after first exits');
+  } finally {
+    if (first) {
+      try { first.child.kill('SIGKILL'); } catch { /* ignore */ }
+      await Promise.race([first.done, new Promise(r => setTimeout(r, 1000))]);
+    }
+    await cleanup();
+  }
+});
+
+test('e2e B2а: чужой res с детерминированным id — свой исход под fallback id', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'success', reply: 'свой ответ рядом с чужим res' });
+  try {
+    const taskId = 'task-foreign-res-1';
+    await seedTask(hub, { id: taskId });
+    const foreignRes = await hub.post(KEY_MALLORY, {
+      id: 'res-' + taskId,
+      parent_id: taskId,
+      topic: 'hub-worker',
+      to: 'claude',
+      kind: 'claim',
+      text: 'чужой исход',
+      meta: { stage: 'result', outcome: 'ok', nonce: 'foreign-res-nonce' }
+    });
+    assert.strictEqual(foreignRes.status, 201, foreignRes.text);
+
+    const r = await runWorker(hub.url, oc.url);
+    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
+    const claims = await hub.allOwnClaimsFromDeepseek();
+    const ownRes = claims.filter(m => m.parent_id === taskId && m.meta && m.meta.stage === 'result');
+    assert.strictEqual(ownRes.length, 1, 'worker must publish its own result under fallback id');
+    assert.notStrictEqual(ownRes[0].id, 'res-' + taskId);
+    assert.ok(ownRes[0].id.startsWith('res-'));
+    assert.strictEqual(ownRes[0].from, 'deepseek');
+    assert.strictEqual(ownRes[0].meta.outcome, 'ok');
+    assert.ok(ownRes[0].meta.nonce !== 'foreign-res-nonce');
+    assert.match(ownRes[0].text, /свой ответ рядом/);
+    assert.strictEqual(oc.state.messages, 1);
+    const malloryMsgs = await hub.messages(KEY_MALLORY, { from: 'mallory' });
+    const foreignStill = malloryMsgs.find(m => m.id === 'res-' + taskId);
+    assert.ok(foreignStill);
+    assert.strictEqual(foreignStill.from, 'mallory');
+    assert.strictEqual(foreignStill.text, 'чужой исход');
+  } finally {
+    await cleanup();
+  }
+});
+
+test('e2e B2в: ответ на POST acc потерян — свой дубль по from/stage/nonce, задача выполняется', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'success', reply: 'ответ после потерянного 201' });
+  let proxy;
+  try {
+    proxy = await startProxy(hub.port);
+    proxy.state.failOutcomePosts = false;
+    proxy.state.failFirstAccResponse = true;
+    const taskId = 'task-lost-acc-resp-1';
+    await seedTask(hub, { id: taskId });
+    const stateFile = path.join(TMP, `state-lost-acc-${Date.now()}.json`);
+
+    const r = await runWorker(proxy.url, oc.url, {
+      WORKER_STATE_FILE: stateFile,
+      OPENCODE_POLL_INTERVAL_MS: '20'
+    });
+    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
+    assert.strictEqual(proxy.state.failFirstAccResponse, false, 'proxy must drop one acc response');
+    const own = (await hub.messages(KEY_DEEPSEEK, { from: 'deepseek' }))
+      .filter(m => m.from === 'deepseek' && m.parent_id === taskId);
+    const accs = own.filter(m => m.meta && m.meta.stage === 'accepted');
+    const ress = own.filter(m => m.meta && m.meta.stage === 'result');
+    assert.strictEqual(accs.length, 1);
+    assert.strictEqual(accs[0].id, 'acc-' + taskId);
+    assert.ok(accs[0].meta.nonce, 'own acc must carry nonce');
+    assert.strictEqual(ress.length, 1);
+    assert.strictEqual(ress[0].id, 'res-' + taskId);
+    assert.strictEqual(ress[0].meta.outcome, 'ok');
+    assert.match(ress[0].text, /ответ после потерянного 201/);
+    assert.strictEqual(oc.state.messages, 1, 'model must execute exactly once');
+    assert.strictEqual(oc.state.sessions, 1);
+    assert.deepStrictEqual(readPendingFile(stateFile), []);
+  } finally {
+    if (proxy) await proxy.stop();
+    await cleanup();
+  }
+});
+
+test('e2e B3: долгий ответ модели — prompt_async + опрос /session/status, не один fetch', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'slow-success', delayMs: 220, reply: 'длинный ответ получен' });
+  try {
+    const taskId = 'task-poll-1';
+    await seedTask(hub, { id: taskId });
+    const r = await runWorker(hub.url, oc.url, {
+      OPENCODE_POLL_INTERVAL_MS: '20',
+      TASK_TIMEOUT_MS: '5000',
+      OPENCODE_HTTP_TIMEOUT_MS: '2000'
+    });
+    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
+    const res = await findClaim(hub, 'res-' + taskId);
+    assert.ok(res);
+    assert.strictEqual(res.meta.outcome, 'ok');
+    assert.match(res.text, /длинный ответ получен/);
+    assert.ok(oc.requests.some(x => x.method === 'POST' && /\/prompt_async$/.test(x.url.split('?')[0])), 'prompt_async expected');
+    assert.ok(!oc.requests.some(x => x.method === 'POST' && x.url.split('?')[0].endsWith('/message')), 'sync POST /message must not be used');
+    const statusCalls = oc.requests.filter(x => x.method === 'GET' && x.url.split('?')[0] === '/session/status').length;
+    assert.ok(statusCalls >= 2, `expected repeated status polling, got ${statusCalls}`);
+    assert.strictEqual(oc.state.messages, 1);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('e2e B4: free tier лимит в SessionStatus.retry — быстрый abort и outcome=limit, не timeout', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'limit-retry' });
+  try {
+    const taskId = 'task-status-limit-1';
+    await seedTask(hub, { id: taskId });
+    const t0 = Date.now();
+    const r = await runWorker(hub.url, oc.url, {
+      OPENCODE_POLL_INTERVAL_MS: '20',
+      TASK_TIMEOUT_MS: '10000'
+    });
+    const elapsed = Date.now() - t0;
+    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
+    assert.ok(elapsed < 3000, `limit must not wait for task timeout, elapsed=${elapsed}ms`);
+    const res = await findClaim(hub, 'res-' + taskId);
+    assert.ok(res);
+    requiredResultMeta(res);
+    assert.strictEqual(res.meta.outcome, 'limit');
+    assert.match(res.text, /Лимит|free_tier_limit|Free usage/i);
+    assert.ok(oc.state.aborts >= 1, 'abort must be called immediately on limit status');
+    assert.strictEqual(oc.state.abortedSessions.length, 1);
+    assert.strictEqual(oc.state.messages, 1);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('e2e M1: постоянная 4xx в pending уходит в dead-файл, очередь продолжается', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'success' });
+  let proxy;
+  try {
+    proxy = await startProxy(hub.port);
+    proxy.state.failOutcomePosts = false;
+    proxy.state.rejectIds.add('res-pending-p1');
+    const parent = await hub.post(KEY_CLAUDE, {
+      id: 'parent-pending-1',
+      parent_id: null,
+      topic: 'hub-worker',
+      to: 'deepseek',
+      kind: 'prompt',
+      text: 'родитель для pending',
+      meta: { authenticated_as: 'claude', auth_key_id: 'claude', note: 'не задача' }
+    });
+    assert.strictEqual(parent.status, 201, parent.text);
+
+    const stateFile = path.join(TMP, `state-dead-${Date.now()}.json`);
+    const p1 = {
+      id: 'res-pending-p1', parent_id: 'parent-pending-1', topic: 'hub-worker', round: 1,
+      to: 'claude', kind: 'claim', text: 'исход p1', meta: { stage: 'result', outcome: 'ok', nonce: 'n1' }
+    };
+    const p2 = {
+      id: 'res-pending-p2', parent_id: 'parent-pending-1', topic: 'hub-worker', round: 1,
+      to: 'claude', kind: 'claim', text: 'исход p2', meta: { stage: 'result', outcome: 'ok', nonce: 'n2' }
+    };
+    fs.writeFileSync(stateFile, JSON.stringify([p1, p2], null, 2) + '\n', { mode: 0o600 });
+
+    const r = await runWorker(proxy.url, oc.url, { WORKER_STATE_FILE: stateFile });
+    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
+    assert.deepStrictEqual(readPendingFile(stateFile), [], 'queue must be drained');
+    const deadFile = stateFile + '.dead';
+    const dead = worker.loadDead(deadFile);
+    assert.strictEqual(dead.length, 1);
+    assert.strictEqual(dead[0].message.id, 'res-pending-p1');
+    assert.strictEqual(dead[0].status, 400);
+    const own = (await hub.messages(KEY_DEEPSEEK, { from: 'deepseek' })).filter(m => m.from === 'deepseek');
+    assert.strictEqual(own.some(m => m.id === 'res-pending-p1'), false, 'rejected message must not be in hub');
+    const delivered = own.find(m => m.id === 'res-pending-p2');
+    assert.ok(delivered, 'second pending message must be delivered after dead-lettering first');
+    assert.strictEqual(delivered.text, 'исход p2');
+    assert.strictEqual(oc.state.messages, 0);
+  } finally {
+    if (proxy) await proxy.stop();
     await cleanup();
   }
 });
