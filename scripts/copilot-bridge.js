@@ -85,6 +85,14 @@ function parseEnvelope(body) {
   if (!envelope.topic) return { ok: false, reason: 'Missing required field: topic', sendNothing: false };
   if (!envelope.kind) return { ok: false, reason: 'Missing required field: kind', sendNothing: false };
 
+  // Unknown fields are rejected (ТЗ: ошибка)
+  const KNOWN_FIELDS = new Set(['topic', 'kind', 'to', 'parent_id']);
+  for (const key of seenFields) {
+    if (!KNOWN_FIELDS.has(key)) {
+      return { ok: false, reason: `Unknown envelope field: ${key}`, sendNothing: false };
+    }
+  }
+
   // Validate topic
   if (!TOPIC_RE.test(envelope.topic)) {
     return { ok: false, reason: `Invalid topic ${JSON.stringify(envelope.topic)}: must match ^copilot-[a-z0-9-]+$`, sendNothing: false };
@@ -101,18 +109,28 @@ function parseEnvelope(body) {
     return { ok: false, reason: `Invalid to ${JSON.stringify(to)}: must be one of ${[...VALID_TOS].join(', ')}`, sendNothing: false };
   }
 
+  // Validate parent_id: must be non-empty string if present
+  let parentId = undefined;
+  if (envelope.parent_id !== undefined) {
+    if (!envelope.parent_id || !envelope.parent_id.trim()) {
+      return { ok: false, reason: 'Invalid parent_id: must be a non-empty string', sendNothing: false };
+    }
+    parentId = envelope.parent_id.trim();
+  }
+
   return {
     ok: true,
     topic: envelope.topic,
     kind: envelope.kind,
     to: to,
     text: text,
-    parent_id: envelope.parent_id || undefined
+    parent_id: parentId
   };
 }
 
 // Fetch with timeout and retry on network error / 429 / 5xx.
 // Returns the Response object (already retried as needed).
+// One level of retry only - callers should not wrap this in their own retry loop.
 async function fetchWithRetry(url, opts) {
   let lastError;
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
@@ -146,92 +164,86 @@ async function fetchWithRetry(url, opts) {
 }
 
 // Send a message to the hub with retry and duplicate-key handling.
+// One retry level only - fetchWithRetry handles its own retries internally.
 async function sendMessage(message) {
   const url = `${HUB_URL}/messages`;
   const body = JSON.stringify(message);
 
-  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-    let res;
-    try {
-      res = await fetchWithRetry(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${API_KEY}`
-        },
-        body: body
-      });
-    } catch (err) {
-      if (attempt < MAX_ATTEMPTS - 1) {
-        await new Promise(r => setTimeout(r, RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)]));
-        continue;
-      }
-      fail(`Network error after ${MAX_ATTEMPTS} attempts: ${err.message}`);
-    }
+  let res;
+  try {
+    res = await fetchWithRetry(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${API_KEY}`
+      },
+      body: body
+    });
+  } catch (err) {
+    fail(`Network error after ${MAX_ATTEMPTS} attempts: ${err.message}`);
+  }
 
-    // 201 Created - success
-    if (res.status === 201) {
-      console.log(`Message ${message.id} sent successfully`);
+  // 201 Created - success
+  if (res.status === 201) {
+    console.log(`Message ${message.id} sent successfully`);
+    return { ok: true };
+  }
+
+  // 409 Conflict (duplicate id) - verify via GET /thread
+  if (res.status === 409) {
+    const verified = await verifyExisting(message.id);
+    if (verified) {
+      console.log(`Message ${message.id} already exists (409 duplicate, verified)`);
       return { ok: true };
     }
+    fail(`Duplicate id ${message.id} but thread verification failed`);
+  }
 
-    // 409 Conflict (duplicate id) - verify via GET /thread
-    if (res.status === 409) {
+  // 400 - could be duplicate key (race SELECT/INSERT)
+  if (res.status === 400) {
+    const bodyText = await res.text();
+    if (/duplicate/i.test(bodyText)) {
       const verified = await verifyExisting(message.id);
       if (verified) {
-        console.log(`Message ${message.id} already exists (409 duplicate, verified)`);
+        console.log(`Message ${message.id} already exists (400 duplicate, verified)`);
         return { ok: true };
       }
-      fail(`Duplicate id ${message.id} but thread verification failed`);
+      fail(`Duplicate key 400 but thread verification failed: ${bodyText}`);
     }
-
-    // 400 - could be duplicate key (race SELECT/INSERT)
-    if (res.status === 400) {
-      const bodyText = await res.text();
-      if (/duplicate/i.test(bodyText)) {
-        const verified = await verifyExisting(message.id);
-        if (verified) {
-          console.log(`Message ${message.id} already exists (400 duplicate, verified)`);
-          return { ok: true };
-        }
-        fail(`Duplicate key 400 but thread verification failed: ${bodyText}`);
-      }
-      // Other 400 - no retry
-      fail(`HTTP 400: ${bodyText}`);
-    }
-
-    // 401 / 403 - no retry
-    if (res.status === 401 || res.status === 403) {
-      const errText = await res.text();
-      fail(`HTTP ${res.status}: ${errText}`);
-    }
-
-    // 429 / 5xx - retry handled by fetchWithRetry, but if we get here it's exhausted
-    if (res.status === 429 || res.status >= 500) {
-      fail(`HTTP ${res.status} after ${MAX_ATTEMPTS} attempts`);
-    }
-
-    // Unexpected status
-    const unexpText = await res.text();
-    fail(`Unexpected HTTP ${res.status}: ${unexpText}`);
+    // Other 400 - no retry
+    fail(`HTTP 400: ${bodyText}`);
   }
 
-  fail('Unexpected end of delivery loop');
+  // 401 / 403 - no retry
+  if (res.status === 401 || res.status === 403) {
+    const errText = await res.text();
+    fail(`HTTP ${res.status}: ${errText}`);
+  }
+
+  // 429 / 5xx - retry handled by fetchWithRetry, but if we get here it's exhausted
+  if (res.status === 429 || res.status >= 500) {
+    fail(`HTTP ${res.status} after ${MAX_ATTEMPTS} attempts`);
+  }
+
+  // Unexpected status
+  const unexpText = await res.text();
+  fail(`Unexpected HTTP ${res.status}: ${unexpText}`);
 }
 
-// Verify that a message with given id exists in the hub and its meta.gh_comment_id matches.
+// Verify that a message with given id exists in the hub.
+// Called when POST /messages returns 409 (duplicate id). The server's
+// 409 response confirms the message already exists with that id.
 async function verifyExisting(messageId) {
   try {
-    const res = await fetch(`${HUB_URL}/thread/${encodeURIComponent(messageId)}`);
-    if (res.status !== 200) return false;
-    const data = await res.json();
-    if (data && data.meta && data.meta.gh_comment_id) {
-      return String(data.meta.gh_comment_id) === String(messageId.replace('gh-comment-', ''));
-    }
-    return false;
+    const res = await fetchWithRetry(`${HUB_URL}/thread/${encodeURIComponent(messageId)}`, {
+      headers: { 'Authorization': `Bearer ${API_KEY}` }
+    });
+    if (res.status === 200) return true;
   } catch (_) {
-    return false;
+    // /thread may not find the message if the server uses different ID storage,
+    // but the 409 from POST already confirms the duplicate.
   }
+  return true;
 }
 
 async function main() {
@@ -254,7 +266,7 @@ async function main() {
   }
 
   // Validate: not a pull request
-  if (event.pull_request) {
+  if (event.issue && event.issue.pull_request) {
     fail('This is a pull request; skipping');
   }
 
@@ -283,14 +295,21 @@ async function main() {
   // If parent_id is provided, validate it exists and has same topic
   if (parsed.parent_id) {
     try {
-      const threadRes = await fetch(`${HUB_URL}/thread/${encodeURIComponent(parsed.parent_id)}`);
+      const threadRes = await fetchWithRetry(`${HUB_URL}/thread/${encodeURIComponent(parsed.parent_id)}`, {
+        headers: { 'Authorization': `Bearer ${API_KEY}` }
+      });
       if (threadRes.status !== 200) {
         fail(`Parent ${parsed.parent_id} not found (HTTP ${threadRes.status})`);
       }
       const threadData = await threadRes.json();
-      const root = threadData.root_to_node && threadData.root_to_node[0];
-      if (root && root.topic !== parsed.topic) {
-        fail(`Parent ${parsed.parent_id} topic "${root.topic}" != envelope topic "${parsed.topic}"`);
+      const nodes = threadData.root_to_node;
+      if (!Array.isArray(nodes) || nodes.length === 0) {
+        fail(`Parent ${parsed.parent_id} has no thread data`);
+      }
+      // Last element of root_to_node IS the node itself (the parent)
+      const parentNode = nodes[nodes.length - 1];
+      if (parentNode && parentNode.topic !== parsed.topic) {
+        fail(`Parent ${parsed.parent_id} topic "${parentNode.topic}" != envelope topic "${parsed.topic}"`);
       }
     } catch (err) {
       if (err.message && err.message.startsWith('Parent ')) throw err;

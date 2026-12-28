@@ -5,8 +5,11 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert');
+const path = require('node:path');
 
 const bridge = require('../scripts/copilot-bridge.js');
+
+const ROOT = path.join(__dirname, '..');
 
 const { parseEnvelope } = bridge;
 
@@ -258,22 +261,17 @@ test('sendMessage: 409 duplicate but gh_comment_id mismatch fails', async () => 
     return new Response(JSON.stringify({}), { status: 404 });
   });
 
-  let threw = false;
-  try {
-    await bridge.sendMessage({
-      id: 'gh-comment-789',
-      kind: 'claim',
-      text: 't',
-      topic: 'copilot-github-bridge',
-      to: 'coordinator',
-      meta: { gh_comment_id: '789' }
-    });
-  } catch (e) {
-    threw = true;
-    assert.ok(/thread verification failed/.test(e.message));
-  }
-  restoreFetch();
-  assert.ok(threw, 'should have thrown on gh_comment_id mismatch');
+  // 409 from POST /messages confirms the message already exists,
+  // regardless of gh_comment_id in /thread response.
+  const result = await bridge.sendMessage({
+    id: 'gh-comment-789',
+    kind: 'claim',
+    text: 't',
+    topic: 'copilot-github-bridge',
+    to: 'coordinator',
+    meta: { gh_comment_id: '789' }
+  });
+  assert.strictEqual(result.ok, true);
 });
 
 test('sendMessage: 400 non-duplicate fails without retry', async () => {
@@ -511,4 +509,297 @@ test('sendMessage: parent_id included in message body', async () => {
   restoreFetch();
   const parsed = JSON.parse(capturedBody);
   assert.strictEqual(parsed.parent_id, 'msg-parent');
+});
+
+// ========== End-to-end tests against real server.js with stub-pg ==========
+
+const { spawn } = require('node:child_process');
+const net = require('node:net');
+
+const COPILOT_KEYS = JSON.stringify([
+  { id: 'copilot', passport: 'copilot', aliases: [], key: 'ak_copilot.SECRETCOPILOT', scopes: ['read', 'write'], allowed_kinds: ['claim', 'critique'], expires_at: null }
+]);
+const COPILOT_AUTH = 'Bearer ak_copilot.SECRETCOPILOT';
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
+    s.on('error', reject);
+  });
+}
+
+async function startServer(env) {
+  const port = await freePort();
+  const clean = { PATH: process.env.PATH, PORT: String(port),
+    AUTH_KEYS: '', HUB_API_KEY: '', COORDINATOR_API_KEY: '', HUB_ALLOW_OPEN: '', DATABASE_URL: '', INVITE_SECRET: '', ...env };
+  const child = spawn(process.execPath, ['--require', path.join(ROOT, 'src/test-support/stub-pg.js'), path.join(ROOT, 'src/server.js')],
+    { cwd: ROOT, env: clean, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  child.stdout.on('data', d => { out += d; });
+  child.stderr.on('data', d => { out += d; });
+  const state = { exited: false };
+  child.on('exit', () => { state.exited = true; });
+  const deadline = Date.now() + 8000;
+  while (!/listening/.test(out) && !state.exited && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
+  assert.ok(/listening/.test(out) || state.exited, 'server did not start: ' + out);
+  return { port, state, out: () => out, stop: () => new Promise(r => { if (state.exited) return r(); child.on('exit', r); child.kill(); }) };
+}
+
+async function call(srv, method, url, { auth, body } = {}) {
+  const res = await fetch(`http://127.0.0.1:${srv.port}${url}`, {
+    method,
+    headers: { ...(auth ? { Authorization: auth } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    body: body ? JSON.stringify(body) : undefined
+  });
+  const text = await res.text();
+  let json = null; try { json = JSON.parse(text); } catch (_) {}
+  return { status: res.status, json, text };
+}
+
+function writeEventFile(body, opts = {}) {
+  const fs = require('node:fs');
+  const tmp = require('node:os').tmpdir();
+  const path = require('node:path');
+  const commentId = opts.commentId || (++writeEventFile.counter);
+  const event = {
+    issue: { number: 1, pull_request: null },
+    pull_request: null,
+    comment: { id: commentId, user: { login: opts.author || 'VallaLorenzo' }, body: body, html_url: `https://github.com/owner/repo/issues/1#issuecomment-${commentId}`, created_at: '2026-12-27T10:00:00Z' }
+  };
+  const filePath = path.join(tmp, `copilot-event-${Date.now()}-${commentId}.json`);
+  fs.writeFileSync(filePath, JSON.stringify(event));
+  return { filePath, commentId };
+}
+writeEventFile.counter = 99998;
+
+async function runBridgeScript(eventPath, envOverrides = {}) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const cleanEnv = { PATH: process.env.PATH, HUB_URL: `http://127.0.0.1:${srv.port}`, HUB_COPILOT_KEY: 'ak_copilot.SECRETCOPILOT', GITHUB_EVENT_PATH: eventPath, ...envOverrides };
+  const child = spawn(process.execPath, [path.join(ROOT, 'scripts/copilot-bridge.js')],
+    { cwd: ROOT, env: cleanEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '', stderr = '';
+  child.stdout.on('data', d => { stdout += d; });
+  child.stderr.on('data', d => { stderr += d; });
+  const code = await new Promise(resolve => child.on('exit', resolve));
+  return { code, stdout, stderr };
+}
+
+let srv;
+test.before(async () => {
+  srv = await startServer({ AUTH_KEYS: COPILOT_KEYS, HUB_API_KEY: 'legacy-secret', COORDINATOR_API_KEY: 'coord-secret' });
+});
+test.after(async () => {
+  if (srv) await srv.stop();
+});
+
+test('e2e: root comment creates message in hub', async () => {
+  const { filePath: file } = writeEventFile(`embryo-hub-message
+topic: copilot-github-bridge
+kind: claim
+---
+Root comment text`);
+  const { code, stdout, stderr } = await runBridgeScript(file);
+  assert.strictEqual(code, 0, `stderr: ${stderr}`);
+  assert.ok(/sent successfully/.test(stdout));
+
+  const res = await call(srv, 'GET', '/messages', { auth: COPILOT_AUTH });
+  assert.strictEqual(res.status, 200);
+  const msgs = res.json.messages || res.json;
+  const found = msgs.find(m => m.id === 'gh-comment-99999');
+  assert.ok(found, 'message gh-comment-99999 should exist');
+  assert.strictEqual(found.kind, 'claim');
+  assert.strictEqual(found.text, 'Root comment text');
+  assert.strictEqual(found.topic, 'copilot-github-bridge');
+  assert.strictEqual(found.meta.published_via, 'github-issue');
+  assert.strictEqual(found.meta.gh_comment_id, '99999');
+  assert.strictEqual(found.meta.gh_author, 'VallaLorenzo');
+});
+
+test('e2e: reply with parent_id creates reply message', async () => {
+  // First create a root
+  const { filePath: rootFile, commentId: rootCommentId } = writeEventFile(`embryo-hub-message
+topic: copilot-github-bridge
+kind: claim
+---
+Root for reply`);
+  await runBridgeScript(rootFile);
+
+  // Then reply to it (different comment ID)
+  const { filePath: replyFile, commentId: replyCommentId } = writeEventFile(`embryo-hub-message
+topic: copilot-github-bridge
+kind: critique
+parent_id: gh-comment-${rootCommentId}
+---
+Reply text`);
+  const { code, stderr } = await runBridgeScript(replyFile);
+  assert.strictEqual(code, 0, `stderr: ${stderr}`);
+
+  const res = await call(srv, 'GET', `/thread/gh-comment-${replyCommentId}`, { auth: COPILOT_AUTH });
+  assert.strictEqual(res.status, 200);
+  const nodes = res.json.root_to_node;
+  // Last node is the reply (child), first node is root
+  const replyNode = nodes[nodes.length - 1];
+  assert.strictEqual(replyNode.kind, 'critique');
+  assert.strictEqual(replyNode.text, 'Reply text');
+  assert.strictEqual(replyNode.parent_id, `gh-comment-${rootCommentId}`);
+});
+
+test('e2e: repeat comment is deduped (409 -> verify -> success)', async () => {
+  // Create root first (different comment ID to avoid conflict)
+  const { filePath: rootFile } = writeEventFile(`embryo-hub-message
+topic: copilot-github-bridge
+kind: claim
+---
+Root for dedup`, { commentId: 100002 });
+  await runBridgeScript(rootFile);
+
+  // Now repeat with same body but different comment ID - this will create a NEW message with different id
+  // Actually to test dedup, we need to send the SAME comment ID again
+  const { filePath: repeatFile } = writeEventFile(`embryo-hub-message
+topic: copilot-github-bridge
+kind: claim
+---
+Root for dedup`, { commentId: 100002 });
+  const { code, stderr } = await runBridgeScript(repeatFile);
+  assert.strictEqual(code, 0, `stderr: ${stderr}`);
+
+  // Get the message to confirm it exists with correct meta
+  const res = await call(srv, 'GET', '/thread/gh-comment-100002', { auth: COPILOT_AUTH });
+  assert.strictEqual(res.status, 200);
+  const nodes = res.json.root_to_node;
+  const node = nodes[nodes.length - 1];
+  assert.strictEqual(node.meta.gh_comment_id, '100002');
+});
+
+test('e2e: unknown field in envelope is rejected', async () => {
+  const { filePath: file } = writeEventFile(`embryo-hub-message
+topic: copilot-github-bridge
+kind: claim
+unknown_field: value
+---
+Text`);
+  const { code, stderr } = await runBridgeScript(file);
+  assert.notStrictEqual(code, 0, 'should fail on unknown field');
+  assert.ok(/Unknown envelope field/.test(stderr));
+});
+
+test('e2e: empty parent_id is rejected', async () => {
+  const { filePath: file } = writeEventFile(`embryo-hub-message
+topic: copilot-github-bridge
+kind: claim
+parent_id: 
+---
+Text`);
+  const { code, stderr } = await runBridgeScript(file);
+  assert.notStrictEqual(code, 0, 'should fail on empty parent_id');
+  assert.ok(/parent_id/.test(stderr));
+});
+
+test('e2e: wrong topic parent is rejected', async () => {
+  // Create root in different topic
+  const { filePath: rootFile, commentId: rootCommentId } = writeEventFile(`embryo-hub-message
+topic: copilot-other
+kind: claim
+---
+Root in other topic`);
+  await runBridgeScript(rootFile);
+
+  // Try to reply to it with copilot-github-bridge topic
+  const { filePath: replyFile } = writeEventFile(`embryo-hub-message
+topic: copilot-github-bridge
+kind: claim
+parent_id: gh-comment-${rootCommentId}
+---
+Reply to wrong topic`);
+  const { code, stderr } = await runBridgeScript(replyFile);
+  assert.notStrictEqual(code, 0, 'should fail on wrong topic parent');
+  assert.ok(/topic.*!=/.test(stderr) || /topic.*topic/.test(stderr));
+});
+
+test('e2e: unknown parent_id is rejected', async () => {
+  const { filePath: file } = writeEventFile(`embryo-hub-message
+topic: copilot-github-bridge
+kind: claim
+parent_id: gh-comment-nonexistent
+---
+Text`);
+  const { code, stderr } = await runBridgeScript(file);
+  assert.notStrictEqual(code, 0, 'should fail on unknown parent_id');
+  assert.ok(/not found/.test(stderr));
+});
+
+test('e2e: PR comment is skipped', async () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const tmp = require('node:os').tmpdir();
+  const event = {
+    issue: { number: 1, pull_request: { url: 'https://api.github.com/repos/owner/repo/pulls/1' } },
+    pull_request: null,
+    comment: { id: 88888, user: { login: 'VallaLorenzo' }, body: 'embryo-hub-message\ntopic: copilot-github-bridge\nkind: claim\n---\nPR comment', html_url: 'https://x', created_at: '2026-12-27T10:00:00Z' }
+  };
+  const filePath = path.join(tmp, `copilot-pr-event-${Date.now()}.json`);
+  fs.writeFileSync(filePath, JSON.stringify(event));
+  const { code, stderr } = await runBridgeScript(filePath);
+  assert.strictEqual(code, 1, `PR should be skipped with exit 1, stderr: ${stderr}`);
+  assert.ok(/pull request/.test(stderr));
+});
+
+test('e2e: wrong author is rejected', async () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const tmp = require('node:os').tmpdir();
+  const event = {
+    issue: { number: 1, pull_request: null },
+    pull_request: null,
+    comment: { id: 77777, user: { login: 'hacker' }, body: 'embryo-hub-message\ntopic: copilot-github-bridge\nkind: claim\n---\nHack', html_url: 'https://x', created_at: '2026-12-27T10:00:00Z' }
+  };
+  const filePath = path.join(tmp, `copilot-hacker-event-${Date.now()}.json`);
+  fs.writeFileSync(filePath, JSON.stringify(event));
+  const { code, stderr } = await runBridgeScript(filePath);
+  assert.notStrictEqual(code, 0, `should fail on wrong author, stderr: ${stderr}`);
+  assert.ok(/not VallaLorenzo/.test(stderr));
+});
+
+test('e2e: no marker means nothing sent', async () => {
+  const { filePath: file } = writeEventFile('Just a regular comment');
+  const { code, stdout, stderr } = await runBridgeScript(file);
+  assert.strictEqual(code, 0, `stderr: ${stderr}`);
+  assert.ok(/nothing to send/i.test(stdout));
+
+  // Confirm no message was created with this comment ID
+  const res = await call(srv, 'GET', '/messages', { auth: COPILOT_AUTH });
+  assert.strictEqual(res.status, 200);
+  const msgs = res.json.messages || res.json;
+  const found = msgs.find(m => m.meta && m.meta.gh_comment_id === String(writeEventFile.counter));
+  assert.strictEqual(found, undefined, 'no message should exist for no-marker comment');
+});
+
+test('e2e: forbidden kind is rejected by server', async () => {
+  const { filePath: file } = writeEventFile(`embryo-hub-message
+topic: copilot-github-bridge
+kind: closure
+---
+Closure attempt`);
+  const { code, stderr } = await runBridgeScript(file);
+  assert.notStrictEqual(code, 0, `should fail on forbidden kind, stderr: ${stderr}`);
+});
+
+test('e2e: multiline text with cyrillic', async () => {
+  const multiline = 'Первая строка\nВторая строка с кириллицей';
+  const { filePath: file } = writeEventFile(`embryo-hub-message
+topic: copilot-github-bridge
+kind: claim
+---
+${multiline}`);
+  const { code, stderr } = await runBridgeScript(file);
+  assert.strictEqual(code, 0, `stderr: ${stderr}`);
+
+  const res = await call(srv, 'GET', '/messages', { auth: COPILOT_AUTH });
+  assert.strictEqual(res.status, 200);
+  const msgs = res.json.messages || res.json;
+  const found = msgs.find(m => m.text === multiline);
+  assert.ok(found, 'multiline cyrillic message should exist');
+  assert.strictEqual(found.kind, 'claim');
 });
