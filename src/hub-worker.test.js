@@ -1,0 +1,893 @@
+'use strict';
+// src/hub-worker.test.js
+// Тесты scripts/hub-worker.js: юнит-функции + e2e против настоящего src/server.js
+// с stub-pg и поддельным OpenCode HTTP-сервером (V1 API) на 127.0.0.1.
+// ТЗ: task-hub-worker-1.
+
+const { test, after } = require('node:test');
+const assert = require('node:assert');
+const path = require('node:path');
+const fs = require('node:fs');
+const os = require('node:os');
+const net = require('node:net');
+const http = require('node:http');
+const crypto = require('node:crypto');
+const { spawn } = require('node:child_process');
+
+const worker = require('../scripts/hub-worker.js');
+
+const ROOT = path.join(__dirname, '..');
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-worker-test-'));
+
+const KEY_DEEPSEEK = 'ak_deepseek.SECRETDEEPSEEK';
+const KEY_CLAUDE = 'ak_claude.SECRETCLAUDE';
+const KEY_MALLORY = 'ak_mallory.SECRETMALLORY';
+const OC_PASSWORD = 'test-opencode-pass';
+
+const HUB_KEYS = JSON.stringify([
+  { id: 'deepseek', passport: 'deepseek', aliases: [], key: KEY_DEEPSEEK, scopes: ['read', 'write'], expires_at: null },
+  { id: 'claude', passport: 'claude', aliases: [], key: KEY_CLAUDE, scopes: ['read', 'write'], expires_at: null },
+  { id: 'mallory', passport: 'mallory', aliases: [], key: KEY_MALLORY, scopes: ['read', 'write'], expires_at: null }
+]);
+
+function zeroTokens() {
+  return { total: 0, input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } };
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
+    s.on('error', reject);
+  });
+}
+
+function sendJson(res, status, obj) {
+  if (res.writableEnded) return;
+  const data = JSON.stringify(obj);
+  res.writeHead(status, { 'content-type': 'application/json' });
+  res.end(data);
+}
+
+async function startHub() {
+  const port = await freePort();
+  const clean = {
+    PATH: process.env.PATH,
+    PORT: String(port),
+    AUTH_KEYS: HUB_KEYS,
+    HUB_API_KEY: '',
+    COORDINATOR_API_KEY: '',
+    HUB_ALLOW_OPEN: '',
+    DATABASE_URL: '',
+    INVITE_SECRET: ''
+  };
+  const child = spawn(process.execPath, [
+    '--require', path.join(ROOT, 'src/test-support/stub-pg.js'),
+    path.join(ROOT, 'src/server.js')
+  ], { cwd: ROOT, env: clean, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  child.stdout.on('data', d => { out += d; });
+  child.stderr.on('data', d => { out += d; });
+  let exited = false;
+  child.on('exit', () => { exited = true; });
+  const deadline = Date.now() + 8000;
+  while (!/listening/.test(out) && !exited && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.ok(/listening/.test(out) && !exited, 'hub server did not start: ' + out);
+
+  const url = `http://127.0.0.1:${port}`;
+  async function request(method, pathname, key, body) {
+    const res = await fetch(url + pathname, {
+      method,
+      headers: {
+        Authorization: `Bearer ${key}`,
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {})
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined
+    });
+    const text = await res.text();
+    let json = null;
+    try { json = text ? JSON.parse(text) : null; } catch { /* ignore */ }
+    return { status: res.status, json, text };
+  }
+  return {
+    url,
+    port,
+    post: (key, msg) => request('POST', '/messages', key, msg),
+    get: (key, pathname) => request('GET', pathname, key),
+    async messages(key, query) {
+      const r = await request('GET', '/messages?' + new URLSearchParams(query).toString(), key);
+      assert.strictEqual(r.status, 200, 'GET /messages failed: ' + r.text);
+      return r.json.messages;
+    },
+    async allOwnClaimsFromDeepseek() {
+      // stub-pg возвращает все строки независимо от фильтров; фильтруем локально.
+      const list = await this.messages(KEY_DEEPSEEK, { from: 'deepseek', kind: 'claim' });
+      return list.filter(m => m.from === 'deepseek' && m.kind === 'claim');
+    },
+    stop: () => new Promise(resolve => {
+      if (exited) return resolve();
+      child.on('exit', resolve);
+      child.kill();
+    })
+  };
+}
+
+function startFakeOpencode(opts = {}) {
+  const state = {
+    mode: opts.mode || 'success',
+    aborts: 0,
+    abortedSessions: [],
+    sessions: 0,
+    messages: 0,
+    sessionSeq: 0,
+    hung: []
+  };
+  const requests = [];
+  const expectedAuth = 'Basic ' + Buffer.from(`opencode:${opts.password || OC_PASSWORD}`).toString('base64');
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      let body = null;
+      try { body = raw ? JSON.parse(raw) : null; } catch { /* keep null */ }
+      const rec = {
+        method: req.method,
+        url: req.url,
+        body,
+        authOk: req.headers.authorization === expectedAuth
+      };
+      requests.push(rec);
+      if (!rec.authOk) return sendJson(res, 401, { error: 'unauthorized' });
+
+      const pathname = req.url.split('?')[0];
+      if (req.method === 'GET' && pathname === '/global/health') {
+        return sendJson(res, 200, { healthy: true, version: opts.version || '1.19.6' });
+      }
+      if (req.method === 'GET' && pathname === '/config') {
+        return sendJson(res, 200, { model: opts.configModel === undefined ? 'opencode/fake-model' : opts.configModel });
+      }
+      if (req.method === 'POST' && pathname === '/session') {
+        state.sessions++;
+        return sendJson(res, 200, { id: `ses_test_${++state.sessionSeq}` });
+      }
+      let m = pathname.match(/^\/session\/([^/]+)\/message$/);
+      if (req.method === 'POST' && m) {
+        state.messages++;
+        const mode = state.mode;
+        if (mode === 'hang') {
+          state.hung.push({ sessionId: m[1], res });
+          return;
+        }
+        if (mode === 'http429') {
+          return sendJson(res, 429, { error: 'Too Many Requests: free usage exceeded' });
+        }
+        if (mode === 'limit') {
+          return sendJson(res, 200, {
+            info: {
+              role: 'assistant', modelID: 'fake-model', providerID: 'opencode', cost: 0,
+              tokens: zeroTokens(), time: { created: Date.now() },
+              error: {
+                name: 'APIError',
+                data: { message: 'Free usage exceeded: free_tier_limit', statusCode: 429, isRetryable: false }
+              }
+            },
+            parts: []
+          });
+        }
+        if (mode === 'limit-output') {
+          return sendJson(res, 200, {
+            info: {
+              role: 'assistant', modelID: 'fake-model', providerID: 'opencode', cost: 0,
+              tokens: zeroTokens(), time: { created: Date.now() },
+              error: { name: 'MessageOutputLengthError', data: {} }
+            },
+            parts: []
+          });
+        }
+        if (mode === 'error') {
+          return sendJson(res, 200, {
+            info: {
+              role: 'assistant', modelID: 'fake-model', providerID: 'opencode', cost: 0,
+              tokens: zeroTokens(), time: { created: Date.now() },
+              error: { name: 'UnknownError', data: { message: 'boom' } }
+            },
+            parts: []
+          });
+        }
+        if (mode === 'empty') {
+          return sendJson(res, 200, {
+            info: {
+              role: 'assistant', modelID: 'fake-model', providerID: 'opencode', cost: 0.001,
+              tokens: zeroTokens(), time: { created: Date.now() }, finish: 'stop'
+            },
+            parts: []
+          });
+        }
+        return sendJson(res, 200, {
+          info: {
+            role: 'assistant',
+            modelID: opts.modelID || 'fake-model',
+            providerID: 'opencode',
+            cost: 0.002,
+            tokens: { total: 20, input: 12, output: 8, reasoning: 0, cache: { read: 0, write: 0 } },
+            time: { created: Date.now() },
+            finish: 'stop'
+          },
+          parts: [{ type: 'text', text: opts.reply || 'готово' }]
+        });
+      }
+      m = pathname.match(/^\/session\/([^/]+)\/abort$/);
+      if (req.method === 'POST' && m) {
+        state.aborts++;
+        state.abortedSessions.push(m[1]);
+        const idx = state.hung.findIndex(x => x.sessionId === m[1]);
+        if (idx >= 0) {
+          const { res: hungRes } = state.hung.splice(idx, 1)[0];
+          try { hungRes.destroy(); } catch { /* ignore */ }
+        }
+        return sendJson(res, 200, true);
+      }
+      m = pathname.match(/^\/session\/([^/]+)\/message$/);
+      if (req.method === 'GET' && m) {
+        return sendJson(res, 200, opts.messagesAfterAbort || []);
+      }
+      return sendJson(res, 404, { error: 'not found' });
+    });
+  });
+
+  return new Promise((resolve, reject) => {
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      resolve({
+        url: `http://127.0.0.1:${port}`,
+        requests,
+        state,
+        stop: () => new Promise(done => {
+          for (const h of state.hung) { try { h.res.destroy(); } catch { /* ignore */ } }
+          server.close(() => done());
+          if (server.closeAllConnections) server.closeAllConnections();
+        })
+      });
+    });
+  });
+}
+
+function startProxy(targetPort) {
+  const state = { failOutcomePosts: true, failAll: false, calls: [] };
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks);
+      let parsed = null;
+      try { parsed = body.length ? JSON.parse(body.toString('utf8')) : null; } catch { /* ignore */ }
+      state.calls.push({ method: req.method, url: req.url, body: parsed });
+      const pathname = req.url.split('?')[0];
+      if (state.failAll) {
+        return sendJson(res, 503, { error: 'hub unavailable (proxy)' });
+      }
+      if (state.failOutcomePosts && req.method === 'POST' && pathname === '/messages' &&
+          parsed && typeof parsed.id === 'string' && parsed.id.startsWith('res-')) {
+        return sendJson(res, 503, { error: 'hub unavailable for outcome (proxy)' });
+      }
+      const headers = { ...req.headers };
+      delete headers.host;
+      headers.host = `127.0.0.1:${targetPort}`;
+      headers['content-length'] = String(body.length);
+      const up = http.request({
+        host: '127.0.0.1', port: targetPort, path: req.url, method: req.method, headers
+      }, upRes => {
+        res.writeHead(upRes.statusCode, upRes.headers);
+        upRes.pipe(res);
+      });
+      up.on('error', err => sendJson(res, 502, { error: err.message }));
+      if (body.length) up.write(body);
+      up.end();
+    });
+  });
+  return new Promise((resolve, reject) => {
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      resolve({
+        url: `http://127.0.0.1:${port}`,
+        state,
+        stop: () => new Promise(done => {
+          server.close(() => done());
+          if (server.closeAllConnections) server.closeAllConnections();
+        })
+      });
+    });
+  });
+}
+
+let stateCounter = 0;
+function spawnWorker(hubUrl, ocUrl, env = {}, args = ['--once']) {
+  const stateFile = env.WORKER_STATE_FILE || path.join(TMP, `state-${process.pid}-${++stateCounter}.json`);
+  const childEnv = {
+    PATH: process.env.PATH,
+    HUB_URL: hubUrl,
+    HUB_API_KEY: KEY_DEEPSEEK,
+    WORKER_AGENT: 'deepseek',
+    TASK_AUTHORS: 'claude',
+    OPENCODE_URL: ocUrl,
+    OPENCODE_SERVER_PASSWORD: OC_PASSWORD,
+    OPENCODE_MODEL: 'opencode/fake-model',
+    TASK_TIMEOUT_MS: '2000',
+    HUB_RETRY_DELAYS_MS: '5,5',
+    HUB_HTTP_TIMEOUT_MS: '2000',
+    OPENCODE_HTTP_TIMEOUT_MS: '2000',
+    WORKER_STATE_FILE: stateFile,
+    ...env
+  };
+  const child = spawn(process.execPath, [path.join(ROOT, 'scripts/hub-worker.js'), ...args], {
+    cwd: ROOT,
+    env: childEnv,
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', d => { stdout += d; });
+  child.stderr.on('data', d => { stderr += d; });
+  const done = new Promise(resolve => {
+    let killed = false;
+    const timer = setTimeout(() => { killed = true; child.kill('SIGKILL'); }, 12000);
+    child.on('exit', (code, signal) => {
+      clearTimeout(timer);
+      resolve({ code, signal, killed, stdout, stderr, stateFile });
+    });
+  });
+  return { child, stateFile, done, stdout: () => stdout, stderr: () => stderr };
+}
+
+async function runWorker(hubUrl, ocUrl, env = {}, args = ['--once']) {
+  return spawnWorker(hubUrl, ocUrl, env, args).done;
+}
+
+function readPendingFile(file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (err) {
+    if (err.code === 'ENOENT') return [];
+    throw err;
+  }
+}
+
+async function setup(opts = {}) {
+  const hub = await startHub();
+  const oc = await startFakeOpencode(opts);
+  const cleanup = async () => {
+    try { await oc.stop(); } catch { /* ignore */ }
+    try { await hub.stop(); } catch { /* ignore */ }
+  };
+  return { hub, oc, cleanup };
+}
+
+async function seedTask(hub, { id, key = KEY_CLAUDE, to = 'deepseek', text = 'Задача', topic = 'hub-worker', meta = { task: 'worker' } }) {
+  const r = await hub.post(key, { id, parent_id: null, topic, to, kind: 'prompt', text, meta });
+  assert.strictEqual(r.status, 201, `seed task ${id} failed: ${r.text}`);
+  return r.json;
+}
+
+async function findClaim(hub, id) {
+  const claims = await hub.allOwnClaimsFromDeepseek();
+  return claims.find(m => m.id === id) || null;
+}
+
+function requiredResultMeta(m) {
+  assert.ok(m && m.meta, 'result meta missing');
+  for (const key of ['stage', 'outcome', 'model', 'opencode_version', 'started_at', 'finished_at', 'attempts', 'tokens', 'cost']) {
+    assert.ok(Object.prototype.hasOwnProperty.call(m.meta, key), `meta.${key} missing`);
+  }
+  assert.strictEqual(m.meta.stage, 'result');
+}
+
+after(() => {
+  try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* ignore */ }
+});
+
+// ===================== Unit tests =====================
+
+test('unit: replyId keeps short ids and hashes long ids deterministically', () => {
+  assert.strictEqual(worker.replyId('acc-', 'task-1'), 'acc-task-1');
+  assert.strictEqual(worker.replyId('res-', 'task-1'), 'res-task-1');
+  const at64 = 'a'.repeat(60);
+  assert.strictEqual(worker.replyId('acc-', at64), 'acc-' + at64);
+  const longId = 'task-' + 'x'.repeat(100);
+  const a1 = worker.replyId('acc-', longId);
+  const a2 = worker.replyId('acc-', longId);
+  assert.strictEqual(a1, a2);
+  assert.ok(a1.length <= 64, 'acc id must be <=64 chars');
+  assert.ok(a1.startsWith('acc-'));
+  const expectedHash = crypto.createHash('sha256').update(longId).digest('hex').slice(0, 40);
+  assert.strictEqual(a1, 'acc-' + expectedHash);
+  assert.strictEqual(worker.replyId('res-', longId), 'res-' + expectedHash);
+  assert.notStrictEqual(worker.replyId('acc-', longId), worker.replyId('res-', longId));
+});
+
+test('unit: truncateText caps at 8000 chars and marks truncation', () => {
+  const short = 'привет';
+  assert.strictEqual(worker.truncateText(short, 8000), short);
+  const long = 'я'.repeat(9000);
+  const out = worker.truncateText(long, 8000);
+  assert.ok(out.length <= 8000, `length=${out.length}`);
+  assert.ok(out.includes('обрезано'));
+  const exact = 'b'.repeat(8000);
+  assert.strictEqual(worker.truncateText(exact, 8000), exact);
+});
+
+test('unit: OPENCODE_URL допускается только http://127.0.0.1', () => {
+  assert.strictEqual(worker.assertLoopbackUrl('http://127.0.0.1:4096').hostname, '127.0.0.1');
+  assert.throws(() => worker.assertLoopbackUrl('http://localhost:4096'));
+  assert.throws(() => worker.assertLoopbackUrl('http://10.0.0.1:4096'));
+  assert.throws(() => worker.assertLoopbackUrl('https://127.0.0.1:4096'));
+  assert.throws(() => worker.assertLoopbackUrl('http://user:pass@127.0.0.1:4096'));
+});
+
+test('unit: parseModelConfig handles provider/model and objects', () => {
+  assert.deepStrictEqual(worker.parseModelConfig('opencode/deepseek-v4.1-flash-free'), {
+    providerID: 'opencode', modelID: 'deepseek-v4.1-flash-free'
+  });
+  assert.deepStrictEqual(worker.parseModelConfig({ providerID: 'p', modelID: 'm' }), { providerID: 'p', modelID: 'm' });
+  assert.strictEqual(worker.parseModelConfig(''), null);
+  assert.strictEqual(worker.parseModelConfig('nomodel'), null);
+  assert.strictEqual(worker.parseModelConfig(null), null);
+  assert.strictEqual(worker.parseList(' claude, alice  bob ').join(','), 'claude,alice,bob');
+});
+
+test('unit: isEligibleTask checks kind/to/meta.task/meta.authenticated_as/author binding', () => {
+  const base = {
+    id: 't1', from: 'claude', to: 'deepseek', kind: 'prompt', text: 'x',
+    meta: { task: 'worker', authenticated_as: 'claude' }
+  };
+  const ctx = { agent: 'deepseek', taskAuthors: ['claude'] };
+  assert.strictEqual(worker.isEligibleTask(base, ctx), true);
+  assert.strictEqual(worker.isEligibleTask({ ...base, meta: { task: 'worker' } }, ctx), false);
+  assert.strictEqual(worker.isEligibleTask({ ...base, meta: { authenticated_as: 'claude' } }, ctx), false);
+  assert.strictEqual(worker.isEligibleTask({ ...base, meta: { ...base.meta, task: 'other' } }, ctx), false);
+  assert.strictEqual(worker.isEligibleTask({ ...base, meta: { ...base.meta, authenticated_as: 'mallory' }, from: 'mallory' }, ctx), false);
+  assert.strictEqual(worker.isEligibleTask({ ...base, from: 'mallory' }, ctx), false);
+  assert.strictEqual(worker.isEligibleTask({ ...base, to: 'claude' }, ctx), false);
+  assert.strictEqual(worker.isEligibleTask({ ...base, kind: 'claim' }, ctx), false);
+  assert.strictEqual(worker.isEligibleTask(base, { agent: 'deepseek', taskAuthors: [] }), false);
+  // ТЗ task-hub-worker-1 без meta.task не является задачей для воркера
+  assert.strictEqual(worker.isEligibleTask({ ...base, meta: { authenticated_as: 'claude', auth_key_id: 'claude' } }, ctx), false);
+});
+
+test('unit: classifyOpencodeResponse distinguishes ok/limit/error/empty', () => {
+  const okResp = {
+    status: 200,
+    json: { info: { role: 'assistant', modelID: 'm' }, parts: [{ type: 'text', text: 'Ответ' }] }
+  };
+  assert.deepStrictEqual(worker.classifyOpencodeResponse(okResp), { outcome: 'ok', text: 'Ответ' });
+
+  const limit429 = {
+    status: 200,
+    json: {
+      info: { role: 'assistant', error: { name: 'APIError', data: { message: 'Free usage exceeded', statusCode: 429, isRetryable: false } } },
+      parts: []
+    }
+  };
+  const rLimit = worker.classifyOpencodeResponse(limit429);
+  assert.strictEqual(rLimit.outcome, 'limit');
+  assert.match(rLimit.text, /Лимит|Free usage/);
+
+  const limitOutput = {
+    status: 200,
+    json: { info: { role: 'assistant', error: { name: 'MessageOutputLengthError', data: {} } }, parts: [] }
+  };
+  assert.strictEqual(worker.classifyOpencodeResponse(limitOutput).outcome, 'limit');
+
+  const contextOverflow = {
+    status: 200,
+    json: { info: { role: 'assistant', error: { name: 'ContextOverflowError', data: { message: 'context too long' } } }, parts: [] }
+  };
+  assert.strictEqual(worker.classifyOpencodeResponse(contextOverflow).outcome, 'limit');
+
+  const errResp = {
+    status: 200,
+    json: { info: { role: 'assistant', error: { name: 'UnknownError', data: { message: 'boom' } } }, parts: [] }
+  };
+  const rErr = worker.classifyOpencodeResponse(errResp);
+  assert.strictEqual(rErr.outcome, 'error');
+  assert.match(rErr.text, /Ошибка модели|boom/);
+
+  const emptyResp = {
+    status: 200,
+    json: { info: { role: 'assistant' }, parts: [{ type: 'reasoning', text: 'думал' }] }
+  };
+  const rEmpty = worker.classifyOpencodeResponse(emptyResp);
+  assert.strictEqual(rEmpty.outcome, 'error');
+  assert.match(rEmpty.text, /Пустой ответ/);
+
+  const http429 = { status: 429, text: 'Too Many Requests', json: null };
+  assert.strictEqual(worker.classifyOpencodeResponse(http429).outcome, 'limit');
+
+  const http500 = { status: 500, text: 'boom', json: null };
+  assert.strictEqual(worker.classifyOpencodeResponse(http500).outcome, 'error');
+
+  const retryLimit = {
+    status: 200,
+    json: {
+      info: { role: 'assistant' },
+      parts: [{ type: 'retry', attempt: 1, error: { name: 'APIError', data: { message: 'free_tier_limit', statusCode: 429, isRetryable: true } } }]
+    }
+  };
+  assert.strictEqual(worker.classifyOpencodeResponse(retryLimit).outcome, 'limit');
+});
+
+// ===================== E2E tests =====================
+
+test('e2e: успех — acc/res, meta, модель из конфига, запрет инструментов в сессии', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'success', reply: 'Готовый ответ модели' });
+  try {
+    const taskId = 'task-ok-1';
+    await seedTask(hub, { id: taskId, text: 'Опиши результат' });
+    const r = await runWorker(hub.url, oc.url);
+    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
+
+    const acc = await findClaim(hub, 'acc-' + taskId);
+    assert.ok(acc, 'acc message must exist');
+    assert.strictEqual(acc.parent_id, taskId);
+    assert.strictEqual(acc.topic, 'hub-worker');
+    assert.strictEqual(acc.to, 'claude');
+    assert.strictEqual(acc.kind, 'claim');
+    assert.strictEqual(acc.meta.stage, 'accepted');
+    assert.ok(!Number.isNaN(Date.parse(acc.meta.deadline)));
+
+    const res = await findClaim(hub, 'res-' + taskId);
+    assert.ok(res, 'res message must exist');
+    requiredResultMeta(res);
+    assert.strictEqual(res.parent_id, taskId);
+    assert.strictEqual(res.topic, 'hub-worker');
+    assert.strictEqual(res.to, 'claude');
+    assert.strictEqual(res.kind, 'claim');
+    assert.strictEqual(res.meta.outcome, 'ok');
+    assert.strictEqual(res.meta.model, 'fake-model');
+    assert.strictEqual(res.meta.opencode_version, '1.19.6');
+    assert.ok(!Number.isNaN(Date.parse(res.meta.started_at)));
+    assert.ok(!Number.isNaN(Date.parse(res.meta.finished_at)));
+    assert.strictEqual(res.meta.attempts, 1);
+    assert.deepStrictEqual(res.meta.tokens, { total: 20, input: 12, output: 8, reasoning: 0, cache: { read: 0, write: 0 } });
+    assert.strictEqual(res.meta.cost, 0.002);
+    assert.match(res.text, /Готовый ответ модели/);
+    assert.ok(res.text.length <= 8000);
+
+    // Все запросы к OpenCode авторизованы Basic-паролем.
+    assert.ok(oc.requests.length >= 3);
+    assert.ok(oc.requests.every(x => x.authOk));
+
+    const sessionReq = oc.requests.find(x => x.method === 'POST' && x.url.split('?')[0] === '/session');
+    assert.ok(sessionReq, 'POST /session expected');
+    const rules = sessionReq.body.permission;
+    assert.ok(Array.isArray(rules));
+    assert.ok(rules.some(r => r.permission === '*' && r.pattern === '*' && r.action === 'deny'));
+    for (const perm of ['bash', 'edit', 'webfetch', 'websearch']) {
+      assert.ok(rules.some(r => r.permission === perm && r.action === 'deny'), `deny rule for ${perm}`);
+    }
+
+    const msgReq = oc.requests.find(x => x.method === 'POST' && /\/message$/.test(x.url.split('?')[0]));
+    assert.ok(msgReq, 'POST /session/:id/message expected');
+    assert.deepStrictEqual(msgReq.body.model, { providerID: 'opencode', modelID: 'fake-model' }); // из GET /config
+    assert.strictEqual(msgReq.body.parts[0].text, 'Опиши результат');
+    assert.ok(msgReq.body.system.includes('данные'));
+    assert.strictEqual(msgReq.body.tools.bash, false);
+    assert.strictEqual(msgReq.body.tools.edit, false);
+    assert.strictEqual(msgReq.body.tools.webfetch, false);
+    // Модель не видит ключи/пароль в теле запроса к OpenCode.
+    const sent = JSON.stringify(msgReq.body) + JSON.stringify(sessionReq.body);
+    assert.ok(!sent.includes('SECRETDEEPSEEK'));
+    assert.ok(!sent.includes(OC_PASSWORD));
+
+    // В файле pending ничего не осталось.
+    assert.deepStrictEqual(readPendingFile(r.stateFile), []);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('e2e: лимит модели — outcome=limit', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'limit' });
+  try {
+    const taskId = 'task-limit-1';
+    await seedTask(hub, { id: taskId });
+    const r = await runWorker(hub.url, oc.url);
+    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
+    const res = await findClaim(hub, 'res-' + taskId);
+    assert.ok(res);
+    requiredResultMeta(res);
+    assert.strictEqual(res.meta.outcome, 'limit');
+    assert.match(res.text, /Лимит|Free usage/i);
+    assert.strictEqual(res.meta.tokens.input, 0);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('e2e: лимит по длине ответа (MessageOutputLengthError) — outcome=limit', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'limit-output' });
+  try {
+    const taskId = 'task-limit-2';
+    await seedTask(hub, { id: taskId });
+    const r = await runWorker(hub.url, oc.url);
+    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
+    const res = await findClaim(hub, 'res-' + taskId);
+    assert.ok(res);
+    assert.strictEqual(res.meta.outcome, 'limit');
+    assert.match(res.text, /MessageOutputLengthError|Лимит/);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('e2e: ошибка модели — outcome=error', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'error' });
+  try {
+    const taskId = 'task-err-1';
+    await seedTask(hub, { id: taskId });
+    const r = await runWorker(hub.url, oc.url);
+    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
+    const res = await findClaim(hub, 'res-' + taskId);
+    requiredResultMeta(res);
+    assert.strictEqual(res.meta.outcome, 'error');
+    assert.match(res.text, /Ошибка модели|boom/);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('e2e: таймаут задачи — abort сессии и outcome=timeout', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'hang' });
+  try {
+    const taskId = 'task-timeout-1';
+    await seedTask(hub, { id: taskId });
+    const t0 = Date.now();
+    const r = await runWorker(hub.url, oc.url, { TASK_TIMEOUT_MS: '350' });
+    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
+    assert.ok(Date.now() - t0 < 5000, 'timeout must fire promptly');
+    const res = await findClaim(hub, 'res-' + taskId);
+    requiredResultMeta(res);
+    assert.strictEqual(res.meta.outcome, 'timeout');
+    assert.match(res.text, /Таймаут|timeout/i);
+    assert.ok(oc.state.aborts >= 1, 'abort endpoint must be called');
+    assert.ok(oc.requests.some(x => x.method === 'POST' && /\/abort$/.test(x.url.split('?')[0])));
+  } finally {
+    await cleanup();
+  }
+});
+
+test('e2e: пустой ответ модели — outcome=error', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'empty' });
+  try {
+    const taskId = 'task-empty-1';
+    await seedTask(hub, { id: taskId });
+    const r = await runWorker(hub.url, oc.url);
+    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
+    const res = await findClaim(hub, 'res-' + taskId);
+    requiredResultMeta(res);
+    assert.strictEqual(res.meta.outcome, 'error');
+    assert.match(res.text, /Пустой ответ/);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('e2e: длинный текст ответа обрезается до 8000 с пометкой', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'success', reply: 'Я'.repeat(12000) });
+  try {
+    const taskId = 'task-longtext-1';
+    await seedTask(hub, { id: taskId });
+    const r = await runWorker(hub.url, oc.url);
+    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
+    const res = await findClaim(hub, 'res-' + taskId);
+    assert.ok(res);
+    assert.strictEqual(res.meta.outcome, 'ok');
+    assert.ok(res.text.length <= 8000, `len=${res.text.length}`);
+    assert.ok(res.text.includes('обрезано'));
+  } finally {
+    await cleanup();
+  }
+});
+
+test('e2e: повторный захват (409 duplicate) — задача пропущена, исход не пишется', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'success' });
+  try {
+    const taskId = 'task-dup-1';
+    await seedTask(hub, { id: taskId });
+    // Другой воркер (mallory) уже взял задачу.
+    const acc = await hub.post(KEY_MALLORY, {
+      id: 'acc-' + taskId,
+      parent_id: taskId,
+      topic: 'hub-worker',
+      to: 'claude',
+      kind: 'claim',
+      text: 'взято другим',
+      meta: { stage: 'accepted', deadline: new Date(Date.now() + 600000).toISOString() }
+    });
+    assert.strictEqual(acc.status, 201, acc.text);
+
+    const r = await runWorker(hub.url, oc.url);
+    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
+    assert.strictEqual(await findClaim(hub, 'res-' + taskId), null, 'no res must be posted by non-owner');
+    assert.strictEqual(oc.state.messages, 0, 'model must not be called');
+    assert.ok(!oc.requests.some(x => x.method === 'POST' && x.url.split('?')[0] === '/session'));
+  } finally {
+    await cleanup();
+  }
+});
+
+test('e2e: чужой автор и prompt без meta.task игнорируются', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'success' });
+  try {
+    const foreignId = 'task-mallory-1';
+    const noTaskId = 'task-notask-1';
+    await seedTask(hub, { id: foreignId, key: KEY_MALLORY, meta: { task: 'worker' } });
+    await seedTask(hub, { id: noTaskId, key: KEY_CLAUDE, meta: { note: 'не задача' } });
+
+    const r = await runWorker(hub.url, oc.url);
+    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
+    for (const id of [foreignId, noTaskId]) {
+      assert.strictEqual(await findClaim(hub, 'acc-' + id), null);
+      assert.strictEqual(await findClaim(hub, 'res-' + id), null);
+    }
+    assert.strictEqual(oc.state.messages, 0);
+    assert.ok(!oc.requests.some(x => x.method === 'POST' && x.url.split('?')[0] === '/session'));
+  } finally {
+    await cleanup();
+  }
+});
+
+test('e2e: перезапуск — своя взятая задача без исхода получает outcome=error и не выполняется', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'success' });
+  try {
+    const taskId = 'task-restart-1';
+    await seedTask(hub, { id: taskId });
+    const acc = await hub.post(KEY_DEEPSEEK, {
+      id: 'acc-' + taskId,
+      parent_id: taskId,
+      topic: 'hub-worker',
+      to: 'claude',
+      kind: 'claim',
+      text: 'принято до перезапуска',
+      meta: { stage: 'accepted', deadline: new Date(Date.now() + 600000).toISOString() }
+    });
+    assert.strictEqual(acc.status, 201, acc.text);
+
+    const r = await runWorker(hub.url, oc.url);
+    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
+    const res = await findClaim(hub, 'res-' + taskId);
+    assert.ok(res, 'recovery result must exist');
+    requiredResultMeta(res);
+    assert.strictEqual(res.meta.outcome, 'error');
+    assert.match(res.text, /перезапуск|не выполняется/i);
+    assert.strictEqual(res.meta.model, null);
+    assert.strictEqual(res.meta.tokens, null);
+    assert.strictEqual(res.meta.cost, null);
+    assert.strictEqual(oc.state.messages, 0, 'task must not be re-executed');
+    assert.ok(!oc.requests.some(x => x.method === 'POST' && x.url.split('?')[0] === '/session'));
+  } finally {
+    await cleanup();
+  }
+});
+
+test('e2e: длинный id задачи (>64) — acc-/res- через sha256, parent_id исходный', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'success' });
+  try {
+    const taskId = 'task-' + 'z'.repeat(90);
+    await seedTask(hub, { id: taskId });
+    const r = await runWorker(hub.url, oc.url);
+    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
+    const accId = worker.replyId('acc-', taskId);
+    const resId = worker.replyId('res-', taskId);
+    assert.ok(accId.length <= 64 && resId.length <= 64);
+    const acc = await findClaim(hub, accId);
+    const res = await findClaim(hub, resId);
+    assert.ok(acc && res);
+    assert.strictEqual(acc.parent_id, taskId);
+    assert.strictEqual(res.parent_id, taskId);
+    assert.strictEqual(res.meta.outcome, 'ok');
+  } finally {
+    await cleanup();
+  }
+});
+
+test('e2e: недоступный POST исхода — файл pending вне репозитория и досылка без повторного выполнения', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'success', reply: 'ответ для досылки' });
+  let proxy;
+  try {
+    proxy = await startProxy(hub.port);
+    const taskId = 'task-resend-1';
+    await seedTask(hub, { id: taskId });
+    const stateFile = path.join(TMP, `state-resend-${Date.now()}.json`);
+
+    // Запуск 1: acc проходит, исход POST получает 503 от прокси и сохраняется в файл.
+    const r1 = await runWorker(proxy.url, oc.url, { WORKER_STATE_FILE: stateFile });
+    assert.strictEqual(r1.code, 1, 'hub delivery failure should be visible in --once exit code\n' + r1.stdout + r1.stderr);
+    assert.strictEqual(await findClaim(hub, 'res-' + taskId), null);
+    const acc = await findClaim(hub, 'acc-' + taskId);
+    assert.ok(acc, 'acc must be delivered before failure');
+    const pending1 = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.strictEqual(pending1.length, 1);
+    assert.strictEqual(pending1[0].id, 'res-' + taskId);
+    assert.strictEqual(pending1[0].meta.outcome, 'ok');
+    assert.strictEqual(oc.state.messages, 1, 'model executed once');
+    // Ключ не попал в файл pending.
+    assert.ok(!fs.readFileSync(stateFile, 'utf8').includes('SECRETDEEPSEEK'));
+    // Файл вне репозитория.
+    assert.ok(!path.resolve(stateFile).startsWith(path.resolve(ROOT) + path.sep));
+
+    // Запуск 2 (хаб всё ещё не принимает res): исход не теряется, модель не вызывается повторно.
+    const r2 = await runWorker(proxy.url, oc.url, { WORKER_STATE_FILE: stateFile });
+    assert.strictEqual(r2.code, 1, r2.stdout + r2.stderr);
+    assert.strictEqual(await findClaim(hub, 'res-' + taskId), null);
+    assert.strictEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')).length, 1);
+    assert.strictEqual(oc.state.messages, 1, 'model must not be re-executed');
+
+    // Запуск 3: хаб ожил — pending досылается, повторного выполнения нет.
+    proxy.state.failOutcomePosts = false;
+    const r3 = await runWorker(proxy.url, oc.url, { WORKER_STATE_FILE: stateFile });
+    assert.strictEqual(r3.code, 0, r3.stdout + r3.stderr);
+    const res = await findClaim(hub, 'res-' + taskId);
+    assert.ok(res, 'pending outcome must be delivered');
+    assert.strictEqual(res.meta.outcome, 'ok');
+    assert.match(res.text, /ответ для досылки/);
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')), []);
+    assert.strictEqual(oc.state.messages, 1, 'model must not be re-executed on resend');
+    assert.strictEqual((await findClaim(hub, 'acc-' + taskId)) !== null, true);
+  } finally {
+    if (proxy) await proxy.stop();
+    await cleanup();
+  }
+});
+
+test('e2e: хаб недоступен целиком — воркер не падает и задачу не берёт', async () => {
+  const { oc, cleanup } = await setup({ mode: 'success' });
+  try {
+    const deadPort = await freePort();
+    const r = await runWorker(`http://127.0.0.1:${deadPort}`, oc.url, {
+      HUB_RETRY_DELAYS_MS: '1,1',
+      HUB_HTTP_TIMEOUT_MS: '300'
+    });
+    assert.strictEqual(r.code, 1, '--once should report hub failure');
+    assert.ok(r.stderr.includes('fatal') || r.stdout.includes('hub unavailable'), r.stdout + r.stderr);
+    assert.strictEqual(oc.state.messages, 0);
+    assert.ok(!oc.requests.some(x => x.method === 'POST' && x.url.split('?')[0] === '/session'));
+  } finally {
+    await cleanup();
+  }
+});
+
+test('e2e: режим цикла (без --once) опрашивает хаб и публикует исход', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'success', reply: 'цикл работает' });
+  let handle;
+  try {
+    const taskId = 'task-loop-1';
+    await seedTask(hub, { id: taskId });
+    handle = spawnWorker(hub.url, oc.url, { POLL_INTERVAL_MS: '100' }, []);
+    const deadline = Date.now() + 6000;
+    let res = null;
+    while (Date.now() < deadline) {
+      res = await findClaim(hub, 'res-' + taskId);
+      if (res) break;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    assert.ok(res, 'loop worker did not publish result');
+    assert.strictEqual(res.meta.outcome, 'ok');
+    assert.match(res.text, /цикл работает/);
+    // Процесс всё ещё жив (цикл, не --once).
+    let exited = false;
+    handle.child.on('exit', () => { exited = true; });
+    await new Promise(r => setTimeout(r, 200));
+    assert.strictEqual(exited, false, 'loop worker must keep running');
+  } finally {
+    if (handle) {
+      try { handle.child.kill('SIGTERM'); } catch { /* ignore */ }
+      await Promise.race([handle.done, new Promise(r => setTimeout(r, 2000))]);
+      try { handle.child.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+    await cleanup();
+  }
+});
