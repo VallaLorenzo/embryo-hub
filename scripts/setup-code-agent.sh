@@ -22,8 +22,12 @@
 #   REPO_URL          публичный https-URL (клон для agent)
 #   PUSH_URL          ssh-URL для push (по умолчанию git@github.com:OWNER/REPO.git)
 #   AGENT_USER        пользователь модели (по умолчанию agent)
-#   WORKER_USER       пользователь воркера (по умолчанию hub-worker; root — не создавать)
-#   WORKER_ENV_FILE   файл переменных воркера (по умолчанию /etc/hub-worker/worker.env)
+#   WORKER_USER       пользователь воркера (по умолчанию из User= службы hub-worker;
+#                     если службы/поля нет — задайте явно; root — не создавать)
+#   WORKER_ENV_FILE   файл переменных воркера (по умолчанию из EnvironmentFile= службы
+#                     hub-worker; если не определить — задайте явно)
+#   CODE_TASK_TIMEOUT секунд на код-задачу (существующее значение в worker.env
+#                     сохраняется; по умолчанию 3600)
 #   CODE_STATE_DIR    каталог состояния воркера, ключ/known_hosts (по умолчанию /var/lib/hub-worker)
 #   CODE_MODEL        модель (по умолчанию opencode/deepseek-v4.1-flash-free)
 #   WORK_ROOT         каталог рабочих копий agent (по умолчанию /home/agent/work)
@@ -34,6 +38,41 @@ set -euo pipefail
 
 die() { printf 'setup-code-agent: %s\n' "$*" >&2; exit 1; }
 say() { printf '[setup-code-agent] %s\n' "$*"; }
+
+# Публичный https-URL GitHub -> ssh-URL для push. В bash ERE нет нежадных
+# квантификаторов, поэтому .git снимаем явно (иначе получалось .git.git).
+derive_push_url() { # https://github.com/OWNER/REPO[.git]
+  local url="${1%/}"
+  [[ "$url" =~ ^https://github\.com/([^/]+)/([^/]+)$ ]] || return 1
+  printf 'git@github.com:%s/%s.git\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]%.git}"
+}
+
+get_env_value() { # file key
+  [[ -f "$1" ]] || return 0
+  grep -E "^$2=" "$1" 2>/dev/null | tail -n 1 | cut -d= -f2- || true
+}
+
+# Уже заданное в worker.env значение CODE_TASK_TIMEOUT сохраняется; иначе
+# CODE_TASK_TIMEOUT из окружения; иначе 3600 (в воркере то же умолчание).
+effective_task_timeout() { # env-file
+  local v=""
+  v="$(get_env_value "${1:-}" CODE_TASK_TIMEOUT)"
+  if [[ -z "$v" ]]; then v="${CODE_TASK_TIMEOUT:-3600}"; fi
+  printf '%s\n' "$v"
+}
+
+# Тестовые режимы (без root, без изменений в системе): печатают вычисленное.
+if [[ "${1:-}" == "--print-push-url" ]]; then
+  [[ $# -eq 2 ]] || die "использование: $0 --print-push-url https://github.com/OWNER/REPO[.git]"
+  [[ "$2" =~ ^https://github\.com/ ]] || die "ожидается https://github.com/OWNER/REPO[.git]"
+  derive_push_url "$2" || die "не удалось вывести PUSH_URL из $2"
+  exit 0
+fi
+if [[ "${1:-}" == "--print-task-timeout" ]]; then
+  [[ $# -eq 2 ]] || die "использование: $0 --print-task-timeout <worker.env>"
+  effective_task_timeout "$2"
+  exit 0
+fi
 
 [[ "$(id -u)" -eq 0 ]] || die "запустите от root (sudo)"
 
@@ -46,8 +85,31 @@ for cmd in git useradd install visudo systemctl ssh-keygen sudo; do
 done
 
 AGENT_USER="${AGENT_USER:-agent}"
-WORKER_USER="${WORKER_USER:-hub-worker}"
-WORKER_ENV_FILE="${WORKER_ENV_FILE:-/etc/hub-worker/worker.env}"
+
+# Пользователь воркера и worker.env: явные параметры, иначе из установленной
+# службы hub-worker (User= и EnvironmentFile=). Не определили — ошибка, чтобы
+# не создать второй worker.env, который служба не читает.
+WORKER_USER="${WORKER_USER:-}"
+WORKER_ENV_FILE="${WORKER_ENV_FILE:-}"
+if [[ -z "$WORKER_USER" || -z "$WORKER_ENV_FILE" ]]; then
+  WORKER_UNIT_TEXT="$(systemctl cat hub-worker.service 2>/dev/null || systemctl cat hub-worker 2>/dev/null || true)"
+  if [[ -z "$WORKER_UNIT_TEXT" ]]; then
+    for unit_path in /etc/systemd/system/hub-worker.service /lib/systemd/system/hub-worker.service /usr/lib/systemd/system/hub-worker.service; do
+      if [[ -f "$unit_path" ]]; then WORKER_UNIT_TEXT="$(cat "$unit_path")"; break; fi
+    done
+  fi
+  if [[ -z "$WORKER_USER" ]]; then
+    WORKER_USER="$(printf '%s\n' "$WORKER_UNIT_TEXT" | sed -n 's/^[[:space:]]*User[[:space:]]*=[[:space:]]*//p' | head -n 1 | tr -d "\"'" | tr -d '[:space:]')"
+  fi
+  if [[ -z "$WORKER_ENV_FILE" ]]; then
+    unit_env="$(printf '%s\n' "$WORKER_UNIT_TEXT" | sed -n 's/^[[:space:]]*EnvironmentFile[[:space:]]*=[[:space:]]*//p' | head -n 1)"
+    unit_env="${unit_env#-}"
+    WORKER_ENV_FILE="$(printf '%s' "$unit_env" | tr -d "\"'" | sed 's/[[:space:]].*$//')"
+  fi
+fi
+[[ -n "$WORKER_USER" ]] || die "не удалось определить User службы hub-worker; задайте WORKER_USER"
+[[ -n "$WORKER_ENV_FILE" ]] || die "не удалось определить EnvironmentFile службы hub-worker; задайте WORKER_ENV_FILE"
+
 CODE_STATE_DIR="${CODE_STATE_DIR:-/var/lib/hub-worker}"
 CODE_MODEL="${CODE_MODEL:-opencode/deepseek-v4.1-flash-free}"
 OPENCODE_PORT="${OPENCODE_PORT:-4098}"
@@ -71,11 +133,7 @@ fi
 REPO_URL="${REPO_URL%/}"
 
 if [[ -z "${PUSH_URL:-}" ]]; then
-  if [[ "$REPO_URL" =~ ^https://github\.com/([^/]+)/([^/]+?)(\.git)?$ ]]; then
-    PUSH_URL="git@github.com:${BASH_REMATCH[1]}/${BASH_REMATCH[2]}.git"
-  else
-    die "не удалось вывести PUSH_URL из REPO_URL; задайте PUSH_URL=git@github.com:OWNER/REPO.git"
-  fi
+  PUSH_URL="$(derive_push_url "$REPO_URL")" || die "не удалось вывести PUSH_URL из REPO_URL; задайте PUSH_URL=git@github.com:OWNER/REPO.git"
 fi
 case "$PUSH_URL" in
   git@*|ssh://*) ;;
@@ -168,10 +226,6 @@ fi
 
 # --- 5. Пароль code-сервера (не печатается) ---
 AGENT_OC_ENV="/etc/hub-agent/agent-opencode.env"
-get_env_value() { # file key
-  [[ -f "$1" ]] || return 0
-  grep -E "^$2=" "$1" 2>/dev/null | tail -n 1 | cut -d= -f2- || true
-}
 OC_PASSWORD="$(get_env_value "$WORKER_ENV_FILE" CODE_OPENCODE_SERVER_PASSWORD)"
 if [[ -z "$OC_PASSWORD" ]]; then
   OC_PASSWORD="$(get_env_value "$AGENT_OC_ENV" OPENCODE_SERVER_PASSWORD)"
@@ -249,11 +303,12 @@ if [[ -f "$WORKER_ENV_FILE" ]]; then
 else
   : > "$NEW_ENV"
 fi
+TASK_TIMEOUT_VALUE="$(effective_task_timeout "$WORKER_ENV_FILE")"
 cat >> "$NEW_ENV" <<EOF
 CODE_OPENCODE_URL=http://127.0.0.1:$OPENCODE_PORT
 CODE_OPENCODE_SERVER_PASSWORD=$OC_PASSWORD
 CODE_OPENCODE_MODEL=$CODE_MODEL
-CODE_TASK_TIMEOUT=1200
+CODE_TASK_TIMEOUT=$TASK_TIMEOUT_VALUE
 CODE_WORK_ROOT=$WORK_ROOT
 CODE_WORKSPACE_HELPER=/usr/local/lib/hub-agent/workspace
 CODE_WORKSPACE_USER=$AGENT_USER
@@ -272,8 +327,10 @@ fi
 rm -f "$NEW_ENV"
 if [[ "$ENV_CHANGED" -eq 1 ]]; then
   say "worker.env обновлён ($WORKER_ENV_FILE): переменные CODE_* (значения секретов не выводились)"
+  systemctl restart hub-worker.service || die "worker.env обновлён, но systemctl restart hub-worker не удался — перезапустите службу вручную"
+  say "служба hub-worker перезапущена (новые CODE_* подхвачены)"
 else
-  say "worker.env без изменений ($WORKER_ENV_FILE)"
+  say "worker.env без изменений ($WORKER_ENV_FILE); перезапуск hub-worker не требуется"
 fi
 
 # --- 8. Публичный ключ и напоминания (без секретов) ---
@@ -294,5 +351,6 @@ cat <<EOF
 4. В $AGENT_HOME/.config/opencode не должно быть MCP-серверов: воркер не примет
    код-задачу, если GET /mcp показывает хоть один не-disabled сервер.
 5. Переменные CODE_* записаны в $WORKER_ENV_FILE (остальные строки не тронуты,
-   секреты не печатались). Перезапустите службу воркера, чтобы она их подхватила.
+   секреты не печатались; существующий CODE_TASK_TIMEOUT сохранён). Если файл
+   менялся, служба hub-worker перезапущена этим скриптом.
 EOF

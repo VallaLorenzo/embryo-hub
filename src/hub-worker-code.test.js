@@ -298,6 +298,19 @@ function startFakeCodeOpencode(opts = {}) {
       session.status = { type: 'idle' };
       return;
     }
+    if (mode === 'toolcalls') {
+      // Промежуточный шаг: finish='tool-calls', сессия ещё busy; финал — позже
+      // (onFinal пишет патч, затем добавляется итоговое сообщение).
+      session.status = { type: 'busy' };
+      addAssistant(session, { finish: 'tool-calls' }, [{ type: 'tool', tool: 'edit', state: { status: 'completed' } }]);
+      const timer = setTimeout(() => {
+        if (session.aborted) return;
+        if (typeof opts.onFinal === 'function') opts.onFinal(session, state);
+        finishSuccess(session);
+      }, 250);
+      state.timers.push(timer);
+      return;
+    }
     if (mode === 'interactions') {
       session.status = { type: 'busy' };
       state.permissions.push({
@@ -344,6 +357,13 @@ function startFakeCodeOpencode(opts = {}) {
         const status = dir && Object.prototype.hasOwnProperty.call(byDir, dir)
           ? byDir[dir]
           : (opts.mcpStatus === undefined ? {} : opts.mcpStatus);
+        const delays = opts.mcpDelayByDir || {};
+        const delay = dir && Object.prototype.hasOwnProperty.call(delays, dir) ? delays[dir] : 0;
+        if (delay > 0) {
+          const t = setTimeout(() => sendJson(res, 200, status), delay);
+          state.timers.push(t);
+          return;
+        }
         return sendJson(res, 200, status);
       }
       if (req.method === 'POST' && pathname === '/session') {
@@ -587,7 +607,7 @@ test('unit code: loadConfig/validateConfig — режим выключен бе�
   const off = worker.loadConfig({ HUB_API_KEY: 'k', OPENCODE_SERVER_PASSWORD: 'p', TASK_AUTHORS: 'claude' });
   assert.strictEqual(off.codeEnabled, false);
   assert.strictEqual(off.codeOpencodeUrl, 'http://127.0.0.1:4098');
-  assert.strictEqual(off.codeTaskTimeoutMs, 1200 * 1000);
+  assert.strictEqual(off.codeTaskTimeoutMs, 3600 * 1000);
   assert.strictEqual(off.codeMaxPatchBytes, 200 * 1024);
   assert.strictEqual(off.codeMaxFiles, 30);
   assert.strictEqual(off.codeWorkRoot, '/home/agent/work');
@@ -911,22 +931,31 @@ test('git publish: сбой push — outcome error без потери прич�
   const patch2 = makePatch(repo2, happyEdit);
   const hookDir = path.join(repo2.bare, 'hooks');
   fs.mkdirSync(hookDir, { recursive: true });
-  fs.writeFileSync(path.join(hookDir, 'pre-receive'),
+  const hookPath = path.join(hookDir, 'pre-receive');
+  fs.writeFileSync(hookPath,
     '#!/bin/sh\n' +
     'M="$(dirname "$0")/reject-once-marker"\n' +
     'if [ ! -f "$M" ]; then : > "$M"; echo "temporary reject" >&2; exit 1; fi\n' +
     'exit 0\n');
+  // На Linux git запускает хук только с правом на исполнение.
+  fs.chmodSync(hookPath, 0o755);
   const cfg2 = cfgForPublish(repo2, { env: { CODE_PUSH_RETRY_DELAYS_MS: '10,10' } });
   const retried = await worker.publishCodePatch(cfg2, { taskId: 'code-retry', base: repo2.base, patch: patch2 });
   assert.strictEqual(retried.outcome, 'ok', JSON.stringify(retried));
   assert.strictEqual(refExists(repo2.bare, 'refs/heads/agent/code-retry'), retried.commit);
   assert.strictEqual(gitExec(repo2.dir, ['--git-dir', repo2.bare, 'rev-list', '--count', 'refs/heads/agent/code-retry']).stdout.trim(), '2');
 
-  // Повторная публикация той же задачи (новый коммит) не перезаписывает ветку:
-  // push без force отклонён, в ветке остаётся ровно один коммит задачи.
-  const again = await worker.publishCodePatch(cfg2, { taskId: 'code-retry', base: repo2.base, patch: patch2 });
-  assert.strictEqual(again.outcome, 'error');
+  // Повторная публикация той же задачи (новый коммит, другое содержимое —
+  // иной sha, иначе push в ту же секунду принял бы up-to-date) не перезаписывает
+  // ветку: push без force отклонён non-fast-forward, в ветке остаётся один коммит задачи.
+  const patch2b = makePatch(repo2, (c, git) => {
+    fs.writeFileSync(path.join(c, 'src', 'a.txt'), 'newer\n');
+    git(['add', '-A']);
+  });
+  const again = await worker.publishCodePatch(cfg2, { taskId: 'code-retry', base: repo2.base, patch: patch2b });
+  assert.strictEqual(again.outcome, 'error', JSON.stringify(again));
   assert.match(again.reason, /git push не удался/);
+  assert.strictEqual(again.branch, null);
   assert.strictEqual(refExists(repo2.bare, 'refs/heads/agent/code-retry'), retried.commit);
   assert.strictEqual(gitExec(repo2.dir, ['--git-dir', repo2.bare, 'rev-list', '--count', 'refs/heads/agent/code-retry']).stdout.trim(), '2');
 });
@@ -1342,6 +1371,72 @@ test('code e2e: повторный запуск после выданного и
   }
 });
 
+test('code e2e: finish=tool-calls при статусе busy не финальный — ждём итоговый ответ и собираем diff', async () => {
+  const repo = makeRepo();
+  const patch = makePatch(repo, happyEdit);
+  const ctx = await setupCode({
+    repo,
+    codeOc: ({ workRootWin }) => ({
+      mode: 'toolcalls',
+      // Патч появляется только к финальному ответу: если бы tool-calls приняли
+      // за финал, collect собрал бы пустой diff.
+      onFinal: () => {
+        fs.writeFileSync(path.join(workRootWin, 'code-tc-1', 'out.patch'), patch);
+      }
+    })
+  });
+  try {
+    await seedTask(ctx.hub, {
+      id: 'code-tc-1',
+      meta: { task: 'code', authenticated_as: 'claude', base_sha: repo.base }
+    });
+    const run = await runCodeWorker(ctx.env);
+    assert.strictEqual(run.code, 0, run.stderr + run.stdout);
+    const res = await findClaim(ctx.hub, 'res-code-tc-1');
+    assert.ok(res, 'res missing');
+    requiredCodeResultMeta(res);
+    assert.strictEqual(res.meta.outcome, 'ok', res.text);
+    assert.strictEqual(res.meta.branch, 'agent/code-tc-1');
+    assert.deepStrictEqual(res.meta.files, ['src/a.txt', 'src/new.txt']);
+    assert.match(res.text, /Готово: изменения внесены/);
+    assert.strictEqual(refExists(repo.bare, 'refs/heads/agent/code-tc-1'), res.meta.commit);
+    assert.ok(ctx.codeOc.state.promptRequests.length === 1);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('code e2e: первый GET /mcp с каталогом задачи ждёт до 60 с (медленный подъём инстанса)', async () => {
+  const repo = makeRepo();
+  const ctx = await setupCode({
+    repo,
+    codeTaskTimeoutMs: 6000,
+    env: { OPENCODE_HTTP_TIMEOUT_MS: '2000' },
+    codeOc: ({ workRootPosix }) => ({
+      mode: 'success',
+      mcpDelayByDir: { [workRootPosix + '/code-mcp-slow-1']: 2300 }
+    })
+  });
+  try {
+    await seedTask(ctx.hub, {
+      id: 'code-mcp-slow-1',
+      meta: { task: 'code', authenticated_as: 'claude', base_sha: repo.base }
+    });
+    const run = await runCodeWorker(ctx.env);
+    assert.strictEqual(run.code, 0, run.stderr + run.stdout);
+    const res = await findClaim(ctx.hub, 'res-code-mcp-slow-1');
+    assert.ok(res, 'res missing');
+    requiredCodeResultMeta(res);
+    // Раньше действовал таймаут 5 с (min(opencodeHttpTimeoutMs, 5000)): при
+    // 2.3 с задержки и httpTimeout 2 с запрос бы упал. Теперь таймаут 60 с.
+    assert.strictEqual(res.meta.outcome, 'ok', res.text);
+    assert.deepStrictEqual(res.meta.files, []);
+    assert.strictEqual(ctx.codeOc.state.sessionRequests.length, 1);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
 // ===================== helper scripts/hub-agent-workspace.sh (настоящий bash+git) =====================
 
 function findBash() {
@@ -1462,6 +1557,42 @@ test('setup-code-agent.sh: синтаксис bash -n и ключевые тре
   // Секреты не печатаются: пароль только пишется в файл, не в stdout.
   assert.doesNotMatch(text, /echo[^\n]*\$\{?OC_PASSWORD/);
   assert.match(text, /printf 'HOME=%s\\nOPENCODE_SERVER_PASSWORD=%s\\n' "\$AGENT_HOME" "\$OC_PASSWORD" > "\$ENV_TMP"/);
+
+  // B1: PUSH_URL из обоих видов REPO_URL (с .git и без), без .git.git.
+  const bashRun = (args) => spawnSync(BASH, [toPosixPath(BASH, setup), ...args], { encoding: 'utf8' });
+  for (const repoUrl of ['https://github.com/owner/repo', 'https://github.com/owner/repo.git', 'https://github.com/owner/my.repo.git']) {
+    const r = bashRun(['--print-push-url', repoUrl]);
+    assert.strictEqual(r.status, 0, `${repoUrl}: ${r.stderr}`);
+    const expected = repoUrl.endsWith('.git') ? repoUrl.replace('https://github.com/', 'git@github.com:') : repoUrl.replace('https://github.com/', 'git@github.com:') + '.git';
+    assert.strictEqual(r.stdout.trim(), expected, repoUrl);
+  }
+  const pBad = bashRun(['--print-push-url', 'https://gitlab.com/owner/repo']);
+  assert.notStrictEqual(pBad.status, 0);
+  assert.match(text, /derive_push_url "\$REPO_URL"/);
+
+  // B2: умолчание 3600 и сохранение уже заданного CODE_TASK_TIMEOUT.
+  assert.doesNotMatch(text, /CODE_TASK_TIMEOUT=1200\b/);
+  assert.match(text, /effective_task_timeout "\$WORKER_ENV_FILE"/);
+  const timeoutEnvEmpty = path.join(TMP, 'worker-env-empty');
+  fs.writeFileSync(timeoutEnvEmpty, 'HUB_URL=https://example.invalid\n');
+  const tDefault = bashRun(['--print-task-timeout', toPosixPath(BASH, timeoutEnvEmpty)]);
+  assert.strictEqual(tDefault.status, 0, tDefault.stderr);
+  assert.strictEqual(tDefault.stdout.trim(), '3600');
+  const timeoutEnvKeep = path.join(TMP, 'worker-env-keep');
+  fs.writeFileSync(timeoutEnvKeep, 'CODE_TASK_TIMEOUT=900\n');
+  const tKeep = bashRun(['--print-task-timeout', toPosixPath(BASH, timeoutEnvKeep)]);
+  assert.strictEqual(tKeep.status, 0, tKeep.stderr);
+  assert.strictEqual(tKeep.stdout.trim(), '900');
+
+  // B4: User/EnvironmentFile берутся из hub-worker.service; без них — ошибка;
+  // в конце — перезапуск hub-worker.
+  assert.match(text, /systemctl cat hub-worker/);
+  assert.match(text, /EnvironmentFile/);
+  assert.match(text, /задайте WORKER_USER/);
+  assert.match(text, /задайте WORKER_ENV_FILE/);
+  assert.match(text, /systemctl restart hub-worker\.service/);
+  assert.doesNotMatch(text, /WORKER_USER="\$\{WORKER_USER:-hub-worker\}"/);
+  assert.doesNotMatch(text, /WORKER_ENV_FILE="\$\{WORKER_ENV_FILE:-\/etc\/hub-worker\/worker\.env\}"/);
 
   const helperText = fs.readFileSync(helper, 'utf8');
   assert.match(helperText, /GIT_CONFIG_GLOBAL=\/dev\/null/);

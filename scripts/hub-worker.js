@@ -35,7 +35,7 @@ const DEFAULTS = {
   // Режим «код» (task-hub-worker-code-1).
   codeOpencodeUrl: 'http://127.0.0.1:4098',
   codeModel: 'opencode/deepseek-v4.1-flash-free',
-  codeTaskTimeoutMs: 1200 * 1000,
+  codeTaskTimeoutMs: 3600 * 1000,
   codeWorkRoot: '/home/agent/work',
   codeWorkspaceHelper: '/usr/local/lib/hub-agent/workspace',
   codeWorkspaceUser: 'agent',
@@ -1412,10 +1412,13 @@ function makeOpencodeClient(cfg, opts = {}) {
       if (!res.json || res.json.healthy !== true) throw new Error('OpenCode health check failed');
       return { version: typeof res.json.version === 'string' ? res.json.version : null };
     },
-    async getMcpStatus() {
-      const res = await expectOk('GET', '/mcp', {
-        timeoutMs: Math.min(cfg.opencodeHttpTimeoutMs, 5000)
-      });
+    async getMcpStatus(opts = {}) {
+      // Короткий таймаут (5 с) — для уже поднятого инстанса. Первый запрос с
+      // каталогом новой задачи поднимает инстанс каталога: даём 60 с.
+      const timeoutMs = Number.isFinite(opts.timeoutMs)
+        ? opts.timeoutMs
+        : Math.min(cfg.opencodeHttpTimeoutMs, 5000);
+      const res = await expectOk('GET', '/mcp', { timeoutMs });
       return res.json;
     },
     async getConfig() {
@@ -1618,6 +1621,9 @@ function isAssistantFinal(assistant, status) {
   if (!assistant || !assistant.info) return false;
   const info = assistant.info;
   if (info.error) return true;
+  // finish='tool-calls' — промежуточный шаг (модель вызвала инструменты):
+  // окончательным он может быть только при статусе сессии idle.
+  if (info.finish === 'tool-calls' && status && status.type !== 'idle') return false;
   if (info.finish) return true;
   if (info.time && info.time.completed) return true;
   if (status && status.type === 'idle') return true;
@@ -1938,8 +1944,9 @@ async function executeAcceptedCodeTask(cfg, task, oc, acceptedThisRun, log) {
     const client = makeOpencodeClient(codeCfg, { directory: workDir });
 
     // 2. MCP в каталоге задачи (конфиг проекта репозитория) — fail-closed.
+    // Первый запрос с новым каталогом поднимает инстанс: таймаут 60 с.
     try {
-      const taskMcp = await client.getMcpStatus();
+      const taskMcp = await client.getMcpStatus({ timeoutMs: Math.max(cfg.opencodeHttpTimeoutMs, 60000) });
       const problem = describeMcpProblem(taskMcp);
       if (problem) {
         return finish('error', `Задача не запущена: ${problem}. Публикация не выполнялась.`);
@@ -2283,7 +2290,7 @@ const USAGE = [
   '  CODE_OPENCODE_URL        отдельный opencode serve под agent (по умолчанию http://127.0.0.1:4098)',
   '  CODE_OPENCODE_SERVER_PASSWORD пароль этого serve (обязателен для включения режима)',
   '  CODE_OPENCODE_MODEL      provider/model (по умолчанию opencode/deepseek-v4.1-flash-free; без фолбэка)',
-  '  CODE_TASK_TIMEOUT        секунд на задачу (по умолчанию 1200; есть CODE_TASK_TIMEOUT_MS)',
+  '  CODE_TASK_TIMEOUT        секунд на задачу (по умолчанию 3600; есть CODE_TASK_TIMEOUT_MS)',
   '  CODE_WORK_ROOT           корень рабочих копий agent (по умолчанию /home/agent/work)',
   '  CODE_WORKSPACE_HELPER    root-owned helper (по умолчанию /usr/local/lib/hub-agent/workspace)',
   '  CODE_WORKSPACE_USER      пользователь для sudo -n -u (по умолчанию agent); CODE_SUDO= пусто — без sudo',
