@@ -43,6 +43,9 @@ function createMcpHandler({ store, readBody, sendJson }) {
         properties: {
           agent: { type: 'string' },
           since: { type: 'string', description: 'ISO-8601 datetime; only messages created after this time' },
+          topic: { type: 'string', description: 'Topic filter (single value)' },
+          exclude_topics: { type: 'array', items: { type: 'string' }, description: 'Topics to exclude (supports * prefix)' },
+          include_service: { type: 'boolean', description: 'Include service kinds (closure-proposal, closure, hide)' },
           limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT }
         }
       }
@@ -134,9 +137,13 @@ function createMcpHandler({ store, readBody, sendJson }) {
       case 'hub_get_inbox': {
         const agent = String(args.agent || (principal && principal.passport) || requestAgent || '').trim();
         if (!agent) throw new Error('agent is required');
-        const all = await store.getInbox(agent, { since: args.since });
+        const topic = args.topic === undefined || args.topic === null ? undefined : (Array.isArray(args.topic) ? args.topic : [args.topic]);
+        const exclude_topics = args.exclude_topics === undefined || args.exclude_topics === null ? undefined : args.exclude_topics;
+        const include_service = args.include_service === true;
         const limit = clampLimit(args.limit);
-        return { agent, total: all.length, messages: lastN(all, limit) };
+        const all = await store.getInbox(agent, { since: args.since, topic, exclude_topics, include_service });
+        const messages = lastN(all, limit);
+        return { agent, total: all.length, returned: messages.length, has_more: all.length > messages.length, messages };
       }
       case 'hub_get_thread': {
         if (!args.id) throw new Error('id is required');

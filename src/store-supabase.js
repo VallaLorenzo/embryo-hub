@@ -297,14 +297,17 @@ async function filterMessages(filters) {
   return result.rows.map(mapRow);
 }
 
-async function getInbox(agent, { since } = {}) {
+async function getInbox(agent, options = {}) {
   await ensureSchema();
+  const { since, topic, exclude_topics, include_service } = options;
   // Base condition is grouped in parentheses: adding `AND created_at > $n` later
   // must not rely on SQL operator precedence (AND binds tighter than OR, so an
   // ungrouped `to_agent = $1 OR to_agent = $2 AND ...` would leave the personal
   // branch (to_agent = $1) unfiltered by since).
   const conditions = ['(to_agent = $1 OR to_agent = $2)'];
   const params = [agent, 'all'];
+  let paramIndex = 3;
+  let topicExplicitlySet = false;
   // null / undefined / blank string mean "no since filter" (HTTP passes null when
   // ?since is absent; ?since= is treated the same as no since).
   const hasSince = since !== undefined && since !== null && String(since).trim() !== '';
@@ -313,7 +316,39 @@ async function getInbox(agent, { since } = {}) {
       throw new Error('Invalid since parameter: expected ISO-8601 date');
     }
     params.push(since);
-    conditions.push(`created_at > $${params.length}`);
+    conditions.push(`created_at > $${paramIndex++}`);
+  }
+  // topic: string or array of strings; if set → topic = ANY($n); explicit topic
+  // overrides default memory-* exclusion.
+  if (topic !== undefined && topic !== null) {
+    const topicArray = Array.isArray(topic) ? topic : [topic];
+    params.push(topicArray);
+    conditions.push(`topic = ANY($${paramIndex++})`);
+    topicExplicitlySet = true;
+  }
+  // exclude_topics: array of strings/patterns; exact match → topic <> $n;
+  // prefix with * → topic NOT LIKE $n (memory-* → topic NOT LIKE 'memory-%').
+  if (exclude_topics !== undefined && exclude_topics !== null) {
+    const excludeArray = Array.isArray(exclude_topics) ? exclude_topics : [exclude_topics];
+    for (const entry of excludeArray) {
+      if (typeof entry !== 'string' || entry === '') continue;
+      if (entry.endsWith('*')) {
+        params.push(entry.slice(0, -1) + '%');
+        conditions.push(`topic NOT LIKE $${paramIndex++}`);
+      } else {
+        params.push(entry);
+        conditions.push(`topic <> $${paramIndex++}`);
+      }
+    }
+  }
+  // include_service: default false → exclude service kinds via kind <> ALL($n).
+  if (include_service !== true) {
+    params.push(['closure-proposal', 'closure', 'hide']);
+    conditions.push(`kind <> ALL($${paramIndex++})`);
+  }
+  // Default memory-* exclusion (only when topic not explicitly set).
+  if (!topicExplicitlySet) {
+    conditions.push(`topic NOT LIKE 'memory-%'`);
   }
   const query = `SELECT * FROM messages WHERE ${conditions.join(' AND ')} ORDER BY created_at ASC`;
   const result = await pool.query(query, params);

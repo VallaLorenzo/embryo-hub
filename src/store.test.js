@@ -304,6 +304,30 @@ function evalInboxCondition(expr, row, params) {
   if (eq) return row.to_agent === params[Number(eq[1]) - 1];
   const gt = e.match(/^created_at\s*>\s*\$(\d+)$/);
   if (gt) return row.created_at > new Date(params[Number(gt[1]) - 1]);
+  const any = e.match(/^topic\s*=\s*ANY\(\$(\d+)\)$/);
+  if (any) {
+    const arr = params[Number(any[1]) - 1];
+    return Array.isArray(arr) && arr.includes(row.topic);
+  }
+  const ne = e.match(/^topic\s*<>\s*\$(\d+)$/);
+  if (ne) return row.topic !== params[Number(ne[1]) - 1];
+  const notLike = e.match(/^topic\s+NOT\s+LIKE\s*\$(\d+)$/);
+  if (notLike) {
+    const pattern = params[Number(notLike[1]) - 1];
+    // Simple glob: % matches any chars, ? matches single char
+    const re = new RegExp('^' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*').replace(/\?/g, '.') + '$');
+    return !re.test(row.topic);
+  }
+  const kindAll = e.match(/^kind\s*<>\s*ALL\(\$(\d+)\)$/);
+  if (kindAll) {
+    const arr = params[Number(kindAll[1]) - 1];
+    return Array.isArray(arr) && !arr.includes(row.kind);
+  }
+  const notLikeLit = e.match(/^topic\s+NOT\s+LIKE\s+'([^']*)'$/);
+  if (notLikeLit) {
+    const re = new RegExp('^' + notLikeLit[1].replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*').replace(/\?/g, '.') + '$');
+    return !re.test(row.topic);
+  }
   throw new Error('cannot evaluate WHERE atom: ' + e);
 }
 
@@ -370,8 +394,10 @@ test('getInbox (г): without since returns everything addressed to the agent and
   const stub = makeInboxQueryFn(inboxFixture());
   const list = await withStubQuery(stub.query, () => storeModule.getInbox('deepseek', {}));
   assert.deepStrictEqual(list.map(m => m.id), ['p-old', 'all-old', 'p-new', 'all-new']);
-  assert.deepStrictEqual(stub.calls[0].params, ['deepseek', 'all']);
+  assert.deepStrictEqual(stub.calls[0].params, ['deepseek', 'all', ['closure-proposal', 'closure', 'hide']]);
   assert.ok(!/created_at\s*>/.test(stub.calls[0].sql), 'no since condition without since');
+  assert.ok(/kind\s*<>\s*ALL\(\$3\)/.test(stub.calls[0].sql), 'excludes service kinds by default');
+  assert.ok(/topic\s+NOT\s+LIKE\s+'memory-%'/.test(stub.calls[0].sql), 'excludes memory-* by default');
 });
 
 test('getInbox (д): messages of another agent never appear (with or without since)', async (t) => {
@@ -389,17 +415,17 @@ test('getInbox: SQL groups the OR condition in parentheses and passes since as $
   await withStubQuery(stub.query, () => storeModule.getInbox('deepseek', { since: SINCE }));
   assert.strictEqual(
     stub.calls[0].sql,
-    'SELECT * FROM messages WHERE (to_agent = $1 OR to_agent = $2) AND created_at > $3 ORDER BY created_at ASC'
+    'SELECT * FROM messages WHERE (to_agent = $1 OR to_agent = $2) AND created_at > $3 AND kind <> ALL($4) AND topic NOT LIKE \'memory-%\' ORDER BY created_at ASC'
   );
-  assert.deepStrictEqual(stub.calls[0].params, ['deepseek', 'all', SINCE]);
+  assert.deepStrictEqual(stub.calls[0].params, ['deepseek', 'all', SINCE, ['closure-proposal', 'closure', 'hide']]);
 
   const stub2 = makeInboxQueryFn(inboxFixture());
   await withStubQuery(stub2.query, () => storeModule.getInbox('deepseek', {}));
   assert.strictEqual(
     stub2.calls[0].sql,
-    'SELECT * FROM messages WHERE (to_agent = $1 OR to_agent = $2) ORDER BY created_at ASC'
+    'SELECT * FROM messages WHERE (to_agent = $1 OR to_agent = $2) AND kind <> ALL($3) AND topic NOT LIKE \'memory-%\' ORDER BY created_at ASC'
   );
-  assert.deepStrictEqual(stub2.calls[0].params, ['deepseek', 'all']);
+  assert.deepStrictEqual(stub2.calls[0].params, ['deepseek', 'all', ['closure-proposal', 'closure', 'hide']]);
 });
 
 test('getInbox (е): invalid since throws Invalid since parameter', async (t) => {
@@ -415,6 +441,70 @@ test('getInbox: null / empty / blank since means "no since filter" (server passe
     const stub = makeInboxQueryFn(inboxFixture());
     const list = await withStubQuery(stub.query, () => storeModule.getInbox('deepseek', { since }));
     assert.deepStrictEqual(list.map(m => m.id), ['p-old', 'all-old', 'p-new', 'all-new'], JSON.stringify(since));
-    assert.deepStrictEqual(stub.calls[0].params, ['deepseek', 'all']);
+    assert.deepStrictEqual(stub.calls[0].params, ['deepseek', 'all', ['closure-proposal', 'closure', 'hide']]);
   }
+});
+
+test('getInbox: explicit topic overrides default memory-* exclusion', async (t) => {
+  const fixture = inboxFixture().concat([
+    msg('mem-1', 'claim', new Date('2026-12-20T10:09:00Z'), null, 'claude', 'deepseek', 'memory topic', 'open')
+  ]);
+  fixture[fixture.length - 1].topic = 'memory-nemotron';
+  const stub = makeInboxQueryFn(fixture);
+  const list = await withStubQuery(stub.query, () => storeModule.getInbox('deepseek', { topic: 'memory-nemotron' }));
+  assert.ok(list.some(m => m.id === 'mem-1'), 'explicit topic memory-nemotron is returned');
+  assert.deepStrictEqual(stub.calls[0].params, ['deepseek', 'all', ['memory-nemotron'], ['closure-proposal', 'closure', 'hide']]);
+  assert.ok(/topic\s*=\s*ANY\(\$3\)/.test(stub.calls[0].sql), 'topic = ANY condition');
+  assert.ok(!/topic\s+NOT\s+LIKE\s+'memory-%'/.test(stub.calls[0].sql), 'no default memory-* exclusion when topic set');
+});
+
+test('getInbox: exclude_topics filters matching topics', async (t) => {
+  const fixture = inboxFixture().concat([
+    msg('mem-1', 'claim', new Date('2026-12-20T10:09:00Z'), null, 'claude', 'deepseek', 'memory topic', 'open')
+  ]);
+  fixture[fixture.length - 1].topic = 'memory-nemotron';
+  const stub = makeInboxQueryFn(fixture);
+  const list = await withStubQuery(stub.query, () => storeModule.getInbox('deepseek', { exclude_topics: ['memory-*'] }));
+  assert.ok(!list.some(m => m.id === 'mem-1'), 'memory-* excluded by pattern');
+  assert.ok(list.some(m => m.id === 'p-new'), 'non-memory topic still returned');
+});
+
+test('getInbox: include_service=false excludes service kinds', async (t) => {
+  const fixture = inboxFixture().concat([
+    msg('svc-1', 'closure', new Date('2026-12-20T10:10:00Z'), null, 'claude', 'deepseek', 'service closure', 'open')
+  ]);
+  const stub = makeInboxQueryFn(fixture);
+  const list = await withStubQuery(stub.query, () => storeModule.getInbox('deepseek', {}));
+  assert.ok(!list.some(m => m.id === 'svc-1'), 'service kind excluded by default');
+  assert.deepStrictEqual(stub.calls[0].params, ['deepseek', 'all', ['closure-proposal', 'closure', 'hide']]);
+});
+
+test('getInbox: include_service=true includes service kinds', async (t) => {
+  const fixture = inboxFixture().concat([
+    msg('svc-1', 'closure', new Date('2026-12-20T10:10:00Z'), null, 'claude', 'deepseek', 'service closure', 'open')
+  ]);
+  const stub = makeInboxQueryFn(fixture);
+  const list = await withStubQuery(stub.query, () => storeModule.getInbox('deepseek', { include_service: true }));
+  assert.ok(list.some(m => m.id === 'svc-1'), 'service kind included with include_service=true');
+});
+
+test('getInbox: since boundary — created_at === since is NOT included', async (t) => {
+  const fixture = inboxFixture();
+  const atSince = msg('at-since', 'claim', new Date(SINCE), null, 'claude', 'deepseek', 'exactly since', 'open');
+  const stub = makeInboxQueryFn(fixture.concat([atSince]));
+  const list = await withStubQuery(stub.query, () => storeModule.getInbox('deepseek', { since: SINCE }));
+  assert.ok(!list.some(m => m.id === 'at-since'), 'created_at === since excluded');
+});
+
+test('getInbox: topic array AND exclude_topics combine', async (t) => {
+  const fixture = inboxFixture().concat([
+    msg('t1', 'claim', new Date('2026-12-20T10:11:00Z'), null, 'claude', 'deepseek', 'topic one', 'open'),
+    msg('t2', 'claim', new Date('2026-12-20T10:12:00Z'), null, 'claude', 'deepseek', 'topic two', 'open')
+  ]);
+  fixture[fixture.length - 2].topic = 'topic-one';
+  fixture[fixture.length - 1].topic = 'topic-two';
+  const stub = makeInboxQueryFn(fixture);
+  const list = await withStubQuery(stub.query, () => storeModule.getInbox('deepseek', { topic: ['topic-one', 'topic-two'], exclude_topics: ['topic-two'] }));
+  assert.ok(list.some(m => m.id === 't1'), 'topic-one included');
+  assert.ok(!list.some(m => m.id === 't2'), 'topic-two excluded');
 });

@@ -626,6 +626,112 @@ test('GET /inbox/:agent with ?since= (empty) -> 200 like no since; with invalid 
   } finally { await s.stop(); }
 });
 
+test('GET /inbox/:agent response shape includes total, returned, has_more', async () => {
+  const s = await startServer({ AUTH_KEYS: KEYS });
+  try {
+    await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ to: 'alpha', topic: 'general' }) });
+    const r = await call(s, 'GET', '/inbox/alpha', { auth: ALPHA });
+    assert.strictEqual(r.status, 200, r.text);
+    assert.strictEqual(r.json.agent, 'alpha');
+    assert.ok(Array.isArray(r.json.messages));
+    assert.strictEqual(typeof r.json.count, 'number');
+    assert.strictEqual(typeof r.json.total, 'number');
+    assert.strictEqual(typeof r.json.returned, 'number');
+    assert.strictEqual(typeof r.json.has_more, 'boolean');
+    assert.strictEqual(r.json.count, r.json.returned);
+    assert.strictEqual(r.json.total, r.json.returned);
+    assert.strictEqual(r.json.has_more, false);
+  } finally { await s.stop(); }
+});
+
+test('GET /inbox/:agent with ?topic= filters by topic', async () => {
+  const s = await startServer({ AUTH_KEYS: KEYS });
+  try {
+    await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ to: 'alpha', topic: 'important' }) });
+    await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ to: 'alpha', topic: 'noise' }) });
+
+    const r = await call(s, 'GET', '/inbox/alpha?topic=important', { auth: ALPHA });
+    assert.strictEqual(r.status, 200, r.text);
+    assert.strictEqual(r.json.total, 1);
+    assert.strictEqual(r.json.returned, 1);
+    assert.strictEqual(r.json.messages[0].topic, 'important');
+
+    const all = await call(s, 'GET', '/inbox/alpha', { auth: ALPHA });
+    assert.strictEqual(all.json.total, 2);
+  } finally { await s.stop(); }
+});
+
+test('GET /inbox/:agent with ?exclude_topics= excludes matching topics', async () => {
+  const s = await startServer({ AUTH_KEYS: KEYS });
+  try {
+    await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ to: 'alpha', topic: 'memory-notes' }) });
+    await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ to: 'alpha', topic: 'general' }) });
+
+    const r = await call(s, 'GET', '/inbox/alpha?exclude_topics=memory-*', { auth: ALPHA });
+    assert.strictEqual(r.status, 200, r.text);
+    assert.strictEqual(r.json.total, 1);
+    assert.strictEqual(r.json.messages[0].topic, 'general');
+  } finally { await s.stop(); }
+});
+
+test('GET /inbox/:agent with ?include_service=true includes service kinds', async () => {
+  const s = await startServer({ AUTH_KEYS: KEYS });
+  try {
+    await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ to: 'alpha', kind: 'closure', topic: 't' }) });
+    await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ to: 'alpha', kind: 'claim', topic: 't' }) });
+
+    // By default service kinds are excluded
+    const def = await call(s, 'GET', '/inbox/alpha', { auth: ALPHA });
+    assert.strictEqual(def.json.total, 1);
+    assert.strictEqual(def.json.messages[0].kind, 'claim');
+
+    // With include_service=true they are included
+    const svc = await call(s, 'GET', '/inbox/alpha?include_service=true', { auth: ALPHA });
+    assert.strictEqual(svc.json.total, 2);
+  } finally { await s.stop(); }
+});
+
+// Copilot acceptance criterion: 100 noise + 3 important, topic=important limit=3 → exactly 3 relevant
+test('GET /inbox/:agent copilot criterion: 100 noise + 3 important, topic=important limit=3', async () => {
+  const s = await startServer({ AUTH_KEYS: KEYS });
+  try {
+    // 100 noise messages
+    for (let i = 0; i < 100; i++) {
+      await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ to: 'alpha', topic: `noise-${i}`, text: `noise ${i}` }) });
+    }
+    // 3 important messages
+    for (let i = 0; i < 3; i++) {
+      await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ to: 'alpha', topic: 'important', text: `important ${i}` }) });
+    }
+
+    const r = await call(s, 'GET', '/inbox/alpha?topic=important&limit=3', { auth: ALPHA });
+    assert.strictEqual(r.status, 200, r.text);
+    assert.strictEqual(r.json.total, 3);
+    assert.strictEqual(r.json.returned, 3);
+    assert.strictEqual(r.json.has_more, false);
+    assert.strictEqual(r.json.messages.length, 3);
+    for (const m of r.json.messages) {
+      assert.strictEqual(m.topic, 'important', 'every returned message must be important');
+    }
+  } finally { await s.stop(); }
+});
+
+test('GET /inbox/:agent with ?limit= truncates to last N messages', async () => {
+  const s = await startServer({ AUTH_KEYS: KEYS });
+  try {
+    for (let i = 0; i < 5; i++) {
+      await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ to: 'alpha', topic: 'general' }) });
+    }
+
+    const r = await call(s, 'GET', '/inbox/alpha?limit=2', { auth: ALPHA });
+    assert.strictEqual(r.status, 200, r.text);
+    assert.strictEqual(r.json.total, 5);
+    assert.strictEqual(r.json.returned, 2);
+    assert.strictEqual(r.json.has_more, true);
+    assert.strictEqual(r.json.messages.length, 2);
+  } finally { await s.stop(); }
+});
+
 // --- ui-3: hide/unhide validation on POST /messages ---
 
 test('ui-3 REST: hide/unhide invalid payloads -> 400 with clear error', async () => {
