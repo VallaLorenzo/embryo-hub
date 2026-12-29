@@ -12,6 +12,7 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
+const hubMerge = require('./hub-merge.js');
 
 const MAX_TEXT_CHARS = 8000;
 
@@ -2103,6 +2104,14 @@ async function runCycle(cfg, runtime = {}) {
   const log = runtime.log || defaultLog;
   const acceptedThisRun = runtime.acceptedThisRun || new Set();
   const summary = { flushed: 0, recovered: 0, processed: 0, outcome: null };
+
+  // Этап 2: автослияние одобренных code-веток (выключено по умолчанию).
+  try {
+    const mergeCfg = hubMerge.loadConfig(process.env, cfg);
+    await hubMerge.runMergeCycle(mergeCfg, { log });
+  } catch (err) {
+    log('merge cycle failed:', formatError(err));
+  }
 
   // 1. Досылка неотправленных исходов.
   try {
