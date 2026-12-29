@@ -16,7 +16,7 @@ const net = require('node:net');
 const path = require('node:path');
 
 const ROOT = path.join(__dirname, '..');
-const DEMO_KEY = 'demo-key';
+const DEMO_KEY = 'ak_demo.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const ONCE = process.argv.includes('--once');
 
 function portIsFree(port) {
@@ -57,7 +57,7 @@ async function main() {
     path.join(ROOT, 'src/server.js')
   ], {
     cwd: ROOT,
-    env: { PATH: process.env.PATH, PORT: String(port), HUB_API_KEY: DEMO_KEY, NODE_ENV: 'development', DOTENV_CONFIG_QUIET: 'true' },
+    env: { PATH: process.env.PATH, PORT: String(port), AUTH_KEYS: JSON.stringify([{ id: 'demo', passport: 'demo', aliases: [], key: DEMO_KEY, scopes: ['read', 'write'], expires_at: null }]), NODE_ENV: 'development', DOTENV_CONFIG_QUIET: 'true' },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   let out = '';

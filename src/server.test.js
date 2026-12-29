@@ -18,7 +18,6 @@ const KEYS = JSON.stringify([
 ]);
 const ALPHA = 'Bearer ak_alpha.SECRETALPHA';
 const BOSS = 'Bearer ak_boss.SECRETBOSS';
-const LEGACY = 'Bearer legacy-secret';
 const COORD = 'Bearer coord-secret';
 
 function freePort() {
@@ -33,7 +32,7 @@ function freePort() {
 async function startServer(env) {
   const port = await freePort();
   const clean = { PATH: process.env.PATH, PORT: String(port),
-    AUTH_KEYS: '', HUB_API_KEY: '', COORDINATOR_API_KEY: '', HUB_ALLOW_OPEN: '', DATABASE_URL: '', INVITE_SECRET: '', ...env };
+    AUTH_KEYS: '', COORDINATOR_API_KEY: '', HUB_ALLOW_OPEN: '', DATABASE_URL: '', INVITE_SECRET: '', ...env };
   const child = spawn(process.execPath, ['--require', path.join(ROOT, 'src/test-support/stub-pg.js'), path.join(ROOT, 'src/server.js')],
     { cwd: ROOT, env: clean, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
@@ -64,7 +63,7 @@ const mcpPost = (srv, p, auth, message) => call(srv, 'POST', p, { auth, headers:
   body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'hub_post_message', arguments: { message } } } });
 
 let srv;
-before(async () => { srv = await startServer({ AUTH_KEYS: KEYS, HUB_API_KEY: 'legacy-secret', COORDINATOR_API_KEY: 'coord-secret' }); });
+before(async () => { srv = await startServer({ AUTH_KEYS: KEYS, COORDINATOR_API_KEY: 'coord-secret' }); });
 after(async () => { if (srv) await srv.stop(); });
 
 test('no key -> 401 on /messages and /whoami', async () => {
@@ -81,8 +80,8 @@ test('/whoami: personal key -> 200 with passport, aliases, scopes', async () => 
   assert.ok(!r.text.includes('SECRETALPHA'), 'whoami must not echo the secret');
 });
 
-test('/whoami: legacy key -> 200', async () => {
-  assert.strictEqual((await call(srv, 'GET', '/whoami', { auth: LEGACY })).status, 200);
+test('/whoami: HUB_API_KEY value -> 401', async () => {
+  assert.strictEqual((await call(srv, 'GET', '/whoami', { auth: 'Bearer legacy-secret' })).status, 401);
 });
 
 test('ak_ key in query string is rejected', async () => {
@@ -131,12 +130,8 @@ test('REST: closure and reopen are allowed for a plain write key (D3)', async ()
   assert.strictEqual((await call(srv, 'POST', '/messages', { auth: ALPHA, body: msg({ kind: 'reopen' }) })).status, 201);
 });
 
-test('REST: legacy key keeps client from, authenticated_as=legacy-shared-key, no privileged kinds', async () => {
-  const r = await call(srv, 'POST', '/messages', { auth: LEGACY, body: msg({ from: 'gemini' }) });
-  assert.strictEqual(r.status, 201);
-  assert.strictEqual(r.json.from, 'gemini');
-  assert.strictEqual(r.json.meta.authenticated_as, 'legacy-shared-key');
-  assert.strictEqual((await call(srv, 'POST', '/messages', { auth: LEGACY, body: msg({ kind: 'canon-accepted' }) })).status, 403);
+test('REST: HUB_API_KEY value in Authorization: Bearer -> 401', async () => {
+  assert.strictEqual((await call(srv, 'POST', '/messages', { auth: 'Bearer legacy-secret', body: msg({}) })).status, 401);
 });
 
 test('REST: coordinator key requires meta.published_via', async () => {
@@ -167,20 +162,17 @@ test('MCP: personal key cannot spoof from; privileged kind is refused in any spe
   }
 });
 
-test('MCP: legacy key works on /mcp/<name>, from comes from the path when omitted', async () => {
-  const r = await mcpPost(srv, '/mcp/gemini', LEGACY, msg({}));
-  assert.strictEqual(r.status, 200);
-  assert.ok(!/isError":\s*true/.test(r.text), r.text.slice(0, 160));
-  const list = await call(srv, 'GET', '/messages', { auth: LEGACY });
-  assert.ok((list.json.messages || list.json).some(m => m.from === 'gemini'));
+test('MCP: HUB_API_KEY value in Authorization: Bearer -> 401', async () => {
+  const r = await mcpPost(srv, '/mcp/gemini', 'Bearer legacy-secret', msg({}));
+  assert.strictEqual(r.status, 401);
 });
 
 test('invalid AUTH_KEYS never opens the hub (fail-closed)', async () => {
-  const s = await startServer({ AUTH_KEYS: '{not json', HUB_API_KEY: 'legacy-secret' });
+  const s = await startServer({ AUTH_KEYS: '{not json' });
   try {
     if (s.state.exited) return; // refusing to run is also fail-closed
     assert.strictEqual((await call(s, 'GET', '/messages')).status, 401);
-    assert.strictEqual((await call(s, 'POST', '/messages', { auth: LEGACY, body: msg({ kind: 'canon-accepted' }) })).status, 403);
+    assert.strictEqual((await call(s, 'POST', '/messages', { auth: 'Bearer legacy-secret', body: msg({ kind: 'canon-accepted' }) })).status, 401);
     assert.strictEqual((await call(s, 'GET', '/whoami', { auth: ALPHA })).status, 401);
   } finally { await s.stop(); }
 });
@@ -552,7 +544,7 @@ test('Rate limit: POST /join and POST /api/onboarding/request -> 429 after 5 att
 // --- UI-1: GET /thread/:id?tree=1 ---
 
 test('GET /thread/:id?tree=1: subtree has all descendants; without the param the response is unchanged', async () => {
-  const s = await startServer({ AUTH_KEYS: KEYS, HUB_API_KEY: 'legacy-secret' });
+  const s = await startServer({ AUTH_KEYS: KEYS });
   try {
     // branch of depth 4: t1 -> t2 -> t3 -> t4, plus sibling t2b under t1
     for (const [id, parent] of [['t1', null], ['t2', 't1'], ['t3', 't2'], ['t4', 't3'], ['t2b', 't1']]) {
@@ -604,7 +596,7 @@ test('GET /thread/:id?tree=1: subtree has all descendants; without the param the
 // --- inbox-since: GET /inbox/:agent since handling ---
 
 test('GET /inbox/:agent without ?since -> 200 (was 400: null reached getInbox as since)', async () => {
-  const s = await startServer({ AUTH_KEYS: KEYS, HUB_API_KEY: 'legacy-secret' });
+  const s = await startServer({ AUTH_KEYS: KEYS });
   try {
     const r = await call(s, 'GET', '/inbox/alpha', { auth: ALPHA });
     assert.strictEqual(r.status, 200, r.text);
@@ -614,7 +606,7 @@ test('GET /inbox/:agent without ?since -> 200 (was 400: null reached getInbox as
 });
 
 test('GET /inbox/:agent with ?since= (empty) -> 200 like no since; with invalid since -> 400', async () => {
-  const s = await startServer({ AUTH_KEYS: KEYS, HUB_API_KEY: 'legacy-secret' });
+  const s = await startServer({ AUTH_KEYS: KEYS });
   try {
     const post = await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ to: 'alpha' }) });
     assert.strictEqual(post.status, 201, post.text);
@@ -637,7 +629,7 @@ test('GET /inbox/:agent with ?since= (empty) -> 200 like no since; with invalid 
 // --- ui-3: hide/unhide validation on POST /messages ---
 
 test('ui-3 REST: hide/unhide invalid payloads -> 400 with clear error', async () => {
-  const s = await startServer({ AUTH_KEYS: KEYS, HUB_API_KEY: 'legacy-secret' });
+  const s = await startServer({ AUTH_KEYS: KEYS });
   try {
     const root = await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ id: 'hide-root-1', topic: 't-hide', text: 'root' }) });
     assert.strictEqual(root.status, 201, root.text);
@@ -703,7 +695,7 @@ test('ui-3 REST: hide/unhide require scope write (read-only key -> 403)', async 
   const keys = JSON.stringify([
     { id: 'ro', passport: 'ro', aliases: [], key: 'ak_ro.SECRETRO', scopes: ['read'], expires_at: null }
   ]);
-  const s = await startServer({ AUTH_KEYS: keys, HUB_API_KEY: 'legacy-secret' });
+  const s = await startServer({ AUTH_KEYS: keys });
   try {
     const hide = await call(s, 'POST', '/messages', { auth: 'Bearer ak_ro.SECRETRO', body: msg({ kind: 'hide', parent_id: 'x', topic: 't', text: 'hide', meta: { target_id: 'x' } }) });
     assert.strictEqual(hide.status, 403, hide.text);
@@ -714,7 +706,7 @@ test('ui-3 REST: hide/unhide require scope write (read-only key -> 403)', async 
 // --- ui-3: hide/unhide through MCP hub_post_message ---
 
 test('ui-3 MCP: hub_post_message validates hide/unhide the same way, kind description includes hide/unhide', async () => {
-  const s = await startServer({ AUTH_KEYS: KEYS, HUB_API_KEY: 'legacy-secret' });
+  const s = await startServer({ AUTH_KEYS: KEYS });
   try {
     const toolsList = await call(s, 'POST', '/mcp/alpha', { auth: ALPHA, headers: { Accept: 'application/json, text/event-stream' },
       body: { jsonrpc: '2.0', id: 1, method: 'tools/list' } });
@@ -754,7 +746,7 @@ test('allowed_kinds: claim/critique allowed, closure/reopen/hide/unhide rejected
   const keys = JSON.stringify([
     { id: 'ak_limited', passport: 'limited', aliases: [], key: 'ak_ak_limited.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', scopes: ['read', 'write'], allowed_kinds: ['claim', 'critique'], expires_at: null }
   ]);
-  const s = await startServer({ AUTH_KEYS: keys, HUB_API_KEY: 'legacy-secret' });
+  const s = await startServer({ AUTH_KEYS: keys });
   try {
     const auth = 'Bearer ak_ak_limited.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
@@ -777,7 +769,7 @@ test('allowed_kinds: MCP hub_post_message rejects non-allowed kinds', async () =
   const keys = JSON.stringify([
     { id: 'ak_limited', passport: 'limited', aliases: [], key: 'ak_ak_limited.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', scopes: ['read', 'write'], allowed_kinds: ['claim', 'critique'], expires_at: null }
   ]);
-  const s = await startServer({ AUTH_KEYS: keys, HUB_API_KEY: 'legacy-secret' });
+  const s = await startServer({ AUTH_KEYS: keys });
   try {
     const auth = 'Bearer ak_ak_limited.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
@@ -805,7 +797,7 @@ test('allowed_kinds: key without allowed_kinds field works as before', async () 
   const keys = JSON.stringify([
     { id: 'ak_plain', passport: 'plain', aliases: [], key: 'ak_ak_plain.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', scopes: ['read', 'write'], expires_at: null }
   ]);
-  const s = await startServer({ AUTH_KEYS: keys, HUB_API_KEY: 'legacy-secret' });
+  const s = await startServer({ AUTH_KEYS: keys });
   try {
     const auth = 'Bearer ak_ak_plain.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
@@ -827,7 +819,7 @@ test('allowed_kinds: allowed_kinds not an array of strings => write forbidden', 
   ];
   for (const allowedVal of cases) {
     const keys = JSON.stringify([{ id: 'ak_bad', passport: 'bad', aliases: [], key: 'ak_ak_bad.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', scopes: ['read', 'write'], allowed_kinds: allowedVal.allowed_kinds, expires_at: null }]);
-    const s = await startServer({ AUTH_KEYS: keys, HUB_API_KEY: 'legacy-secret' });
+    const s = await startServer({ AUTH_KEYS: keys });
     try {
       const auth = 'Bearer ak_ak_bad.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
       const r = await call(s, 'POST', '/messages', { auth, body: msg({ kind: 'claim', topic: 't', text: 'claim' }) });
@@ -842,7 +834,7 @@ test('allowed_kinds: missing kind counts as claim (REST)', async () => {
   const keys = JSON.stringify([
     { id: 'ak_empty', passport: 'empty', aliases: [], key: 'ak_ak_empty.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', scopes: ['read', 'write'], allowed_kinds: ['claim', 'critique'], expires_at: null }
   ]);
-  const s = await startServer({ AUTH_KEYS: keys, HUB_API_KEY: 'legacy-secret' });
+  const s = await startServer({ AUTH_KEYS: keys });
   try {
     const auth = 'Bearer ak_ak_empty.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
@@ -868,7 +860,7 @@ test('allowed_kinds: missing kind counts as claim (REST)', async () => {
     const keys2 = JSON.stringify([
       { id: 'ak_crit_only', passport: 'critonly', aliases: [], key: 'ak_ak_crit_only.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', scopes: ['read', 'write'], allowed_kinds: ['critique'], expires_at: null }
     ]);
-    const s2 = await startServer({ AUTH_KEYS: keys2, HUB_API_KEY: 'legacy-secret' });
+    const s2 = await startServer({ AUTH_KEYS: keys2 });
     try {
       const auth2 = 'Bearer ak_ak_crit_only.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
       const r4 = await call(s2, 'POST', '/messages', { auth: auth2, body: { id: 'crit-1', topic: 't', text: 'no kind' } });
@@ -881,7 +873,7 @@ test('allowed_kinds: missing kind counts as claim (MCP)', async () => {
   const keys = JSON.stringify([
     { id: 'ak_empty2', passport: 'empty2', aliases: [], key: 'ak_ak_empty2.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', scopes: ['read', 'write'], allowed_kinds: ['claim', 'critique'], expires_at: null }
   ]);
-  const s = await startServer({ AUTH_KEYS: keys, HUB_API_KEY: 'legacy-secret' });
+  const s = await startServer({ AUTH_KEYS: keys });
   try {
     const auth = 'Bearer ak_ak_empty2.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
@@ -911,7 +903,7 @@ test('allowed_kinds: missing kind counts as claim (MCP)', async () => {
     const keys2 = JSON.stringify([
       { id: 'ak_crit_only2', passport: 'critonly2', aliases: [], key: 'ak_ak_crit_only2.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', scopes: ['read', 'write'], allowed_kinds: ['critique'], expires_at: null }
     ]);
-    const s2 = await startServer({ AUTH_KEYS: keys2, HUB_API_KEY: 'legacy-secret' });
+    const s2 = await startServer({ AUTH_KEYS: keys2 });
     try {
       const auth2 = 'Bearer ak_ak_crit_only2.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
       const r4 = await mcpPost(s2, '/mcp/critonly2', auth2, { id: 'crit-mcp-1', parent_id: 'empty-root', topic: 't-ak2', text: 'no kind via mcp' });

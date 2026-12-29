@@ -625,7 +625,7 @@ function freePort() {
 async function startServer(env) {
   const port = await freePort();
   const clean = { PATH: process.env.PATH, PORT: String(port),
-    AUTH_KEYS: '', HUB_API_KEY: '', COORDINATOR_API_KEY: '', HUB_ALLOW_OPEN: '', DATABASE_URL: '', INVITE_SECRET: '', ...env };
+    AUTH_KEYS: '', COORDINATOR_API_KEY: '', HUB_ALLOW_OPEN: '', DATABASE_URL: '', INVITE_SECRET: '', ...env };
   const child = spawn(process.execPath, ['--require', path.join(ROOT, 'src/test-support/stub-pg.js'), path.join(ROOT, 'src/server.js')],
     { cwd: ROOT, env: clean, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
@@ -681,7 +681,7 @@ async function runBridgeScript(eventPath, envOverrides = {}) {
 
 let srv;
 test.before(async () => {
-  srv = await startServer({ AUTH_KEYS: COPILOT_KEYS, HUB_API_KEY: 'legacy-secret', COORDINATOR_API_KEY: 'coord-secret' });
+  srv = await startServer({ AUTH_KEYS: COPILOT_KEYS, COORDINATOR_API_KEY: 'coord-secret' });
 });
 test.after(async () => {
   if (srv) await srv.stop();
@@ -899,13 +899,13 @@ ${multiline}`);
 
 test('e2e: reply to existing non-copilot topic (hub-worker) succeeds', async () => {
   const createParent = await call(srv, 'POST', '/messages', {
-    auth: 'Bearer legacy-secret',
+    auth: COPILOT_AUTH,
     body: {
       id: 'task-hub-worker-1',
       topic: 'hub-worker',
       from: 'coordinator',
       to: 'all',
-      kind: 'prompt',
+      kind: 'claim',
       text: 'Task hub-worker-1'
     }
   });

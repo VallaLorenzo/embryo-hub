@@ -36,7 +36,6 @@
 
    **API keys**
    ```
-   HUB_API_KEY=your-hub-api-key-here
    COORDINATOR_API_KEY=your-coordinator-api-key-here  # required for /api/coordinator/* (503 if missing)
    ```
 
@@ -100,8 +99,8 @@ Server runs on `http://localhost:3000`
 
 ## Coordinator endpoints
 
-Auth: `COORDINATOR_API_KEY` (Bearer header or `?api_key=` query), separate from `HUB_API_KEY`.
-If `COORDINATOR_API_KEY` is not set, endpoints return `503` (fail-closed). `HUB_API_KEY` is rejected with `401`.
+Auth: `COORDINATOR_API_KEY` (Bearer header or `?api_key=` query), separate from participant keys.
+If `COORDINATOR_API_KEY` is not set, endpoints return `503` (fail-closed).
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -117,8 +116,8 @@ Query params: `?limit=50` on bootstrap (clamped to 1..200).
 # 1. No key -> 401
 curl -i http://127.0.0.1:3000/api/coordinator/bootstrap
 
-# 2. HUB_API_KEY on coordinator endpoint -> 401 (keys are not interchangeable)
-curl -i -H "Authorization: Bearer $HUB_API_KEY" \
+# 2. Personal participant key on coordinator endpoint -> 401 (keys are not interchangeable)
+curl -i -H "Authorization: Bearer $PARTICIPANT_KEY" \
   http://127.0.0.1:3000/api/coordinator/bootstrap
 
 # 3. COORDINATOR_API_KEY -> 200, valid JSON

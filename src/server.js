@@ -16,7 +16,6 @@ const handleMcp = createMcpHandler({ store, readBody, sendJson });
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
-const API_KEY = process.env.HUB_API_KEY || '';
 const COORDINATOR_API_KEY = process.env.COORDINATOR_API_KEY || '';
 const INVITE_SECRET = process.env.INVITE_SECRET || '';
 // Public base URL for invite links (never derived from the client-supplied Host header)
@@ -148,7 +147,7 @@ function readBody(req) {
   });
 }
 
-// Auth: parse ak_* keys from headers, fallback to legacy HUB_API_KEY.
+// Auth: parse ak_* keys from headers.
 // Returns { ok: true, principal } or { ok: false, status: 401, error }.
 // B2: invalid non-empty AUTH_KEYS => deny-all (not silent open mode).
 function checkApiKey(req) {
@@ -164,25 +163,22 @@ function checkApiKey(req) {
   }
   if (parsed.ok) return { ok: true, principal: parsed.principal };
 
-  // Legacy HUB_API_KEY support during transition
+  const providedKey = (req.headers['authorization'] && req.headers['authorization'].startsWith('Bearer '))
+    ? req.headers['authorization'].slice(7).trim()
+    : searchParams.get('api_key');
+
+  // Determine if AUTH_KEYS is configured (fail-closed when invalid JSON).
   let authKeysPresent;
   try {
     authKeysPresent = auth.loadAuthKeys().length > 0;
   } catch {
     authKeysPresent = true; // AUTH_KEYS configured but invalid => treat as present (fail-closed)
   }
-  const API_KEY = process.env.HUB_API_KEY || '';
-  const providedKey = (req.headers['authorization'] && req.headers['authorization'].startsWith('Bearer '))
-    ? req.headers['authorization'].slice(7).trim()
-    : searchParams.get('api_key');
 
-  // Open mode only when NO AUTH_KEYS and NO HUB_API_KEY AND explicit HUB_ALLOW_OPEN=1
-  if (!authKeysPresent && !API_KEY && !process.env.COORDINATOR_API_KEY && process.env.HUB_ALLOW_OPEN === '1') {
+  // Open mode only when NO AUTH_KEYS AND explicit HUB_ALLOW_OPEN=1
+  if (!authKeysPresent && !process.env.COORDINATOR_API_KEY && process.env.HUB_ALLOW_OPEN === '1') {
     return { ok: true, principal: { id: 'dev', passport: 'dev', aliases: [], scopes: ['read', 'write', 'close:threads', 'admin:coordinator', 'write:digest'], keyId: 'dev' } };
   }
-
-  const legacy = auth.parseLegacyKey(providedKey, API_KEY, authKeysPresent);
-  if (legacy) return { ok: true, principal: legacy };
 
   // S2: COORDINATOR_API_KEY also works on non-coordinator endpoints as admin
   if (process.env.COORDINATOR_API_KEY && providedKey === process.env.COORDINATOR_API_KEY) {
@@ -217,7 +213,7 @@ function checkScope(principal, kind) {
   return { ok: true };
 }
 
-// Check coordinator API key (COORDINATOR_API_KEY, fail-closed: never falls back to HUB_API_KEY)
+// Check coordinator API key (COORDINATOR_API_KEY, fail-closed)
 // Returns { ok: true } or { ok: false, status, error }
 function checkCoordinatorKey(req, searchParams) {
   if (!COORDINATOR_API_KEY) {
@@ -443,8 +439,8 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, service: 'embryo-hub', commit: process.env.RENDER_GIT_COMMIT || null });
     }
 
-    // Coordinator endpoints: separate key (COORDINATOR_API_KEY), fail-closed,
-    // never fall back to HUB_API_KEY. Existing routes are untouched.
+    // Coordinator endpoints: separate key (COORDINATOR_API_KEY), fail-closed.
+    // Existing routes are untouched.
     if (isCoordinatorRoute(pathname)) {
       const coordAuth = checkCoordinatorKey(req, searchParams);
       if (!coordAuth.ok) {
@@ -680,19 +676,19 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 201, { ok: true, request_id: requestId, status: 'pending_coordinator' });
     }
 
-    // API key required for all other endpoints (new auth + legacy HUB_API_KEY)
+    // API key required for all other endpoints (AUTH_KEYS)
     const authResult = checkApiKey(req);
     if (!authResult.ok) {
       return sendJson(res, authResult.status, { error: authResult.error });
     }
     const principal = authResult.principal;
 
-    // 7. Универсальный MCP-сервер (защищён HUB_API_KEY / AUTH_KEYS)
+    // 7. Универсальный MCP-сервер (защищён AUTH_KEYS)
     if (pathname === '/mcp' || pathname.startsWith('/mcp/')) {
       return await handleMcp(req, res, principal);
     }
 
-    // 6. Дайджесты координатора (чтение, требует HUB_API_KEY)
+    // 6. Дайджесты координатора (чтение, требует AUTH_KEYS)
     if (req.method === 'GET' && pathname === '/digests') {
       const limit = searchParams.get('limit');
       const list = await store.getCoordinatorDigests({ limit });
@@ -731,13 +727,12 @@ const server = http.createServer(async (req, res) => {
       }
       // B1: bind author to key — overwrite from with key's passport,
       // write authenticated_as and auth_key_id into meta (client-supplied values ignored)
-      const isLegacy = principal.keyId === 'legacy-hub';
-      if (!isLegacy) payload.from = principal.passport;
+      payload.from = principal.passport;
       if (!payload.meta || typeof payload.meta !== 'object' || Array.isArray(payload.meta)) payload.meta = {};
       if (principal.keyId === 'coordinator-key' && !(typeof payload.meta.published_via === 'string' && payload.meta.published_via.trim())) {
         return sendJson(res, 400, { error: 'meta.published_via is required with the coordinator key' });
       }
-      payload.meta.authenticated_as = isLegacy ? 'legacy-shared-key' : principal.passport;
+      payload.meta.authenticated_as = principal.passport;
       payload.meta.auth_key_id = principal.keyId;
       // ui-3: серверная валидация hide/unhide (target_id, корень, parent_id, привилегированный корень)
       await validateHideUnhideWithStore(payload, store);
@@ -814,8 +809,6 @@ async function start() {
     }
     if (authKeysPresent) {
       console.log('🔐 API key authentication enabled (AUTH_KEYS)');
-    } else if (API_KEY) {
-      console.log('🔐 API key authentication enabled (HUB_API_KEY legacy)');
     } else {
       console.log('⚠️  No API key configured - running in open mode (dev)');
     }

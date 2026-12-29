@@ -149,21 +149,15 @@ function createMcpHandler({ store, readBody, sendJson }) {
           throw new Error('message must be an object');
         }
         if (principal) {
-          const isLegacy = principal.keyId === 'legacy-hub';
           const payload = { ...args.message };
           // M1: normalize kind to lowercase (case-insensitive matching)
           if (typeof payload.kind === 'string') payload.kind = auth.normalizeKind(payload.kind);
           if (auth.isProtectedKind(payload.kind)) {
             throw new Error('Forbidden: kind "' + payload.kind + '" is server-only');
           }
-          if (isLegacy) {
-            payload.from = (typeof payload.from === 'string' && payload.from.trim()) ? payload.from : requestAgent;
-            if (!payload.from) throw new Error('message.from is required with the shared key on /mcp');
-          } else {
-            payload.from = principal.passport;
-          }
+          payload.from = principal.passport;
           if (!payload.meta || typeof payload.meta !== 'object' || Array.isArray(payload.meta)) payload.meta = {};
-          payload.meta.authenticated_as = isLegacy ? 'legacy-shared-key' : principal.passport;
+          payload.meta.authenticated_as = principal.passport;
           payload.meta.auth_key_id = principal.keyId;
           const required = auth.requiresScope(payload.kind);
           if (required && !auth.hasScope(principal, required)) {
@@ -285,8 +279,8 @@ function createMcpHandler({ store, readBody, sendJson }) {
     const requestAgent = pathAgent || headerAgent || null;
 
     // B3: for /mcp/<name>, path segment must match principal's passport or alias → 403
-    // legacy-hub and coordinator-key are exempt (shared keys can address any agent)
-    if (pathAgent && principal && principal.keyId !== 'legacy-hub' && principal.keyId !== 'coordinator-key') {
+    // coordinator-key is exempt (shared key can address any agent)
+    if (pathAgent && principal && principal.keyId !== 'coordinator-key') {
       if (!auth.agentMatchesPrincipal(pathAgent, principal)) {
         return sendJson(res, 403, rpcError(null, -32603, `Forbidden: agent "${pathAgent}" does not match key passport/alias`));
       }

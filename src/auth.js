@@ -117,32 +117,6 @@ function requiresScope(rawKind) {
   return 'write';
 }
 
-// Legacy HUB_API_KEY support during transition.
-// Returns { ok: true, principal } with scopes [read, write] or null.
-function parseLegacyKey(providedKey, apiKey, authKeysPresent) {
-  if (!apiKey) return null;
-  if (providedKey !== apiKey) return null;
-
-  if (authKeysPresent) {
-    // Legacy key works but only with [read, write], no privileged kinds
-    return {
-      id: 'legacy-hub',
-      passport: 'legacy-hub',
-      aliases: [],
-      scopes: ['read', 'write'],
-      keyId: 'legacy-hub'
-    };
-  }
-  // No AUTH_KEYS configured: legacy key works as before (full access)
-  return {
-    id: 'legacy-hub',
-    passport: 'legacy-hub',
-    aliases: [],
-    scopes: ['read', 'write', 'close:threads', 'admin:coordinator', 'write:digest'],
-    keyId: 'legacy-hub'
-  };
-}
-
 // Check that path/header agent matches principal's passport or alias (B3).
 // Returns true if allowed, false if 403 should be returned.
 function agentMatchesPrincipal(pathAgent, principal) {
@@ -176,7 +150,6 @@ module.exports = {
   hasScope,
   requiresScope,
   normalizeKind,
-  parseLegacyKey,
   agentMatchesPrincipal,
   isProtectedKind,
   checkAllowedKind

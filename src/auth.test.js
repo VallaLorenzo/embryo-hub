@@ -6,15 +6,12 @@ const auth = require('./auth.js');
 
 // Save original env
 const origAuthKeys = process.env.AUTH_KEYS;
-const origHubKey = process.env.HUB_API_KEY;
 const origCoordKey = process.env.COORDINATOR_API_KEY;
 const origAllowOpen = process.env.HUB_ALLOW_OPEN;
 
-function setEnv(authKeys, hubKey, coordKey, allowOpen) {
+function setEnv(authKeys, coordKey, allowOpen) {
   if (authKeys === undefined) delete process.env.AUTH_KEYS;
   else process.env.AUTH_KEYS = authKeys;
-  if (hubKey === undefined) delete process.env.HUB_API_KEY;
-  else process.env.HUB_API_KEY = hubKey;
   if (coordKey === undefined) delete process.env.COORDINATOR_API_KEY;
   else process.env.COORDINATOR_API_KEY = coordKey;
   if (allowOpen === undefined) delete process.env.HUB_ALLOW_OPEN;
@@ -24,8 +21,6 @@ function setEnv(authKeys, hubKey, coordKey, allowOpen) {
 function restoreEnv() {
   if (origAuthKeys === undefined) delete process.env.AUTH_KEYS;
   else process.env.AUTH_KEYS = origAuthKeys;
-  if (origHubKey === undefined) delete process.env.HUB_API_KEY;
-  else process.env.HUB_API_KEY = origHubKey;
   if (origCoordKey === undefined) delete process.env.COORDINATOR_API_KEY;
   else process.env.COORDINATOR_API_KEY = origCoordKey;
   if (origAllowOpen === undefined) delete process.env.HUB_ALLOW_OPEN;
@@ -145,33 +140,6 @@ test('parsePrincipal returns 401 for invalid key', async (t) => {
   const r = auth.parsePrincipal({ authorization: 'Bearer ak_ak_nemotron.bad' }, 'http://localhost/');
   assert.strictEqual(r.ok, false);
   assert.strictEqual(r.status, 401);
-});
-
-// ---- parseLegacyKey ----
-
-test('parseLegacyKey returns null when HUB_API_KEY unset', async (t) => {
-  setEnv(JSON.stringify([testKeyRecord]), undefined, undefined, undefined);
-  assert.strictEqual(auth.parseLegacyKey('anything', undefined, true), null);
-});
-
-test('parseLegacyKey returns null for wrong key', async (t) => {
-  setEnv(JSON.stringify([testKeyRecord]), 'hub-secret', undefined, undefined);
-  assert.strictEqual(auth.parseLegacyKey('wrong', 'hub-secret', true), null);
-});
-
-test('parseLegacyKey returns limited scopes when AUTH_KEYS present', async (t) => {
-  setEnv(JSON.stringify([testKeyRecord]), 'hub-secret', undefined, undefined);
-  const p = auth.parseLegacyKey('hub-secret', 'hub-secret', true);
-  assert.ok(p);
-  assert.deepStrictEqual(p.scopes, ['read', 'write']);
-  assert.strictEqual(p.passport, 'legacy-hub');
-});
-
-test('parseLegacyKey returns full scopes when AUTH_KEYS empty', async (t) => {
-  setEnv(undefined, 'hub-secret', undefined, undefined);
-  const p = auth.parseLegacyKey('hub-secret', 'hub-secret', false);
-  assert.ok(p);
-  assert.deepStrictEqual(p.scopes, ['read', 'write', 'close:threads', 'admin:coordinator', 'write:digest']);
 });
 
 // ---- hasScope ----

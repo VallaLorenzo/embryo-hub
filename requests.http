@@ -5,7 +5,7 @@
 @topic = seed-v0.1
 @round = 1
 @msgId = msg_01
-@apiKey = your-api-key-here  # Set HUB_API_KEY in Render Environment Variables
+@apiKey = your-ak-key-here  # Set AUTH_KEYS participant key (ak_*) in Render Environment Variables
 
 ### Проверка работоспособности сервера (public, без API ключа)
 # Ожидается: 200 OK
