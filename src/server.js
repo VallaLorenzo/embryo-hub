@@ -761,8 +761,24 @@ const server = http.createServer(async (req, res) => {
       } catch {
         return sendJson(res, 400, { error: 'Invalid agent name in URL' });
       }
-      const list = await store.getInbox(agent, { since: searchParams.get('since') });
-      return sendJson(res, 200, { agent, count: list.length, messages: list });
+      const since = searchParams.get('since');
+      const topicParam = searchParams.get('topic');
+      const topic = topicParam ? topicParam.split(',').map(s => s.trim()).filter(Boolean) : undefined;
+      const excludeTopicsParam = searchParams.get('exclude_topics');
+      const exclude_topics = excludeTopicsParam ? excludeTopicsParam.split(',').map(s => s.trim()).filter(Boolean) : undefined;
+      const include_service = searchParams.get('include_service') === 'true' || searchParams.get('include_service') === '1';
+      const limitParam = searchParams.get('limit');
+      const limit = limitParam ? Math.max(1, Math.min(200, Number.parseInt(limitParam, 10))) : undefined;
+      const all = await store.getInbox(agent, { since, topic, exclude_topics, include_service });
+      const messages = limit !== undefined ? all.slice(-limit) : all;
+      return sendJson(res, 200, {
+        agent,
+        count: messages.length,
+        total: all.length,
+        returned: messages.length,
+        has_more: limit !== undefined ? all.length > messages.length : false,
+        messages
+      });
     }
 
     // 5. Получение ветки по ID узла
