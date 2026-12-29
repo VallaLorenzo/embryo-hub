@@ -436,8 +436,8 @@ test('merge: чужой ревьюер отклоняется, master не ме�
   try {
     const commit = makeBranch(repo, 'task-foreign', addFile('docs/feature.txt', 'ok\n'));
     const res = await stub.seedResult({ taskId: 'task-foreign', commit });
-    const approval = await stub.postApproval({ resId: res.id, commit, key: KEY_MALLORY });
     merge.setEnabled(cfg, true);
+    const approval = await stub.postApproval({ resId: res.id, commit, key: KEY_MALLORY });
     const { c, now } = clock();
     await runCycle(cfg, { now });
 
@@ -460,6 +460,7 @@ test('merge: чужой ревьюер отклоняется, master не ме�
 test('merge: не тот sha (результат или голова ветки) — отказ', async () => {
   const { stub, repo, cfg } = await setup();
   try {
+    merge.setEnabled(cfg, true);
     const c1 = makeBranch(repo, 'task-sha-a', addFile('docs/a.txt', 'a\n'));
     const res1 = await stub.seedResult({ taskId: 'task-sha-a', commit: c1 });
     const appr1 = await stub.postApproval({ resId: res1.id, commit: 'f'.repeat(40) });
@@ -469,7 +470,6 @@ test('merge: не тот sha (результат или голова ветки)
     const appr2 = await stub.postApproval({ resId: res2.id, commit: c2 });
     pushBranchCommit(repo, 'task-sha-b', addFile('docs/b.txt', 'moved\n'));
 
-    merge.setEnabled(cfg, true);
     const { now } = clock();
     await runCycle(cfg, { now });
 
@@ -498,8 +498,8 @@ test('merge: конфликт с master — отказ, master не меняет
       fs.writeFileSync(path.join(c, 'src', 'a.txt'), 'master value\n');
     });
     const res = await stub.seedResult({ taskId: 'task-conflict', commit: branchCommit });
-    const approval = await stub.postApproval({ resId: res.id, commit: branchCommit });
     merge.setEnabled(cfg, true);
+    const approval = await stub.postApproval({ resId: res.id, commit: branchCommit });
     const { now } = clock();
     await runCycle(cfg, { now });
 
@@ -525,8 +525,8 @@ test('merge: защищённый путь — ждёт подтверждени
     });
     // meta.files намеренно пуст: защита считается по фактическому diff.
     const res = await stub.seedResult({ taskId, commit, meta: { files: [] } });
-    const approval = await stub.postApproval({ resId: res.id, commit });
     merge.setEnabled(cfg, true);
+    const approval = await stub.postApproval({ resId: res.id, commit });
     const { c, now } = clock();
     await runCycle(cfg, { now });
 
@@ -575,9 +575,9 @@ test('merge: красные тесты — отказ, отсутствующи�
   try {
     const commit = makeBranch(red.repo, 'task-red', addFile('docs/red.txt', 'red\n'));
     const res = await red.stub.seedResult({ taskId: 'task-red', commit });
+    merge.setEnabled(red.cfg, true);
     await red.stub.postApproval({ resId: res.id, commit });
     red.stub.state.gh.mode = 'red';
-    merge.setEnabled(red.cfg, true);
     const { now } = clock();
     await runCycle(red.cfg, { now });
 
@@ -598,9 +598,9 @@ test('merge: красные тесты — отказ, отсутствующи�
   try {
     const commit = makeBranch(missing.repo, 'task-missing', addFile('docs/missing.txt', 'x\n'));
     const res = await missing.stub.seedResult({ taskId: 'task-missing', commit });
+    merge.setEnabled(missing.cfg, true);
     const approval = await missing.stub.postApproval({ resId: res.id, commit });
     missing.stub.state.gh.mode = 'missing';
-    merge.setEnabled(missing.cfg, true);
     const { c, now } = clock();
     const t0 = c.t;
     await runCycle(missing.cfg, { now });
@@ -638,8 +638,8 @@ test('merge: уход master — кандидат пересобирается �
     const taskId = 'task-moved';
     const commit = makeBranch(repo, taskId, addFile('docs/moved.txt', 'branch\n'));
     const res = await stub.seedResult({ taskId, commit });
-    await stub.postApproval({ resId: res.id, commit });
     merge.setEnabled(cfg, true);
+    await stub.postApproval({ resId: res.id, commit });
     const { c, now } = clock();
     const t0 = c.t;
     stub.state.gh.mode = 'pending';
@@ -676,7 +676,6 @@ test('merge: выключатель — по умолчанию выключен
     const taskId = 'task-switch';
     const commit = makeBranch(repo, taskId, addFile('docs/switch.txt', 'switch\n'));
     const res = await stub.seedResult({ taskId, commit });
-    await stub.postApproval({ resId: res.id, commit });
     const { now } = clock();
 
     // По умолчанию выключено: ничего не делаем.
@@ -688,6 +687,7 @@ test('merge: выключатель — по умолчанию выключен
     assert.strictEqual(remoteRefSha(repo, `refs/heads/merge/${taskId}`), null);
 
     merge.setEnabled(cfg, true);
+    await stub.postApproval({ resId: res.id, commit });
     // Заглушка check-runs выключает автослияние в момент проверки тестов:
     // push в master должен быть остановлен проверкой выключателя.
     stub.state.gh.handler = (sha) => {
@@ -722,8 +722,8 @@ test('merge: откат после неподтверждённого health —
       fs.writeFileSync(path.join(c, 'docs', 'rollback.txt'), 'new file\n');
     });
     const res = await stub.seedResult({ taskId, commit });
-    await stub.postApproval({ resId: res.id, commit });
     merge.setEnabled(cfg, true);
+    await stub.postApproval({ resId: res.id, commit });
     const { c, now } = clock();
     const t0 = c.t;
     await runCycle(cfg, { now });
@@ -735,7 +735,13 @@ test('merge: откат после неподтверждённого health —
     assert.strictEqual(showFile(repo, masterSha(repo), 'docs/rollback.txt'), 'new file\n');
     assert.strictEqual(merge.isEnabled(cfg), true);
 
-    c.t = t0 + 1001;
+    for (const dt of [150000, 300000, 450000]) {
+      c.t = t0 + dt;
+      await runCycle(cfg, { now });
+      assert.strictEqual(stub.mergeOutcomes().filter(m => m.meta.outcome === 'rolled-back').length, 0);
+      assert.strictEqual(merge.isEnabled(cfg), true);
+    }
+    c.t = t0 + 600000;
     await runCycle(cfg, { now });
     const rolled = stub.mergeOutcomes().find(m => m.meta.outcome === 'rolled-back');
     assert.ok(rolled, 'rolled-back outcome expected');
@@ -768,8 +774,8 @@ test('merge: если master ушёл дальше, при сбое деплоя
     const taskId = 'task-no-revert';
     const commit = makeBranch(repo, taskId, addFile('docs/no-revert.txt', 'x\n'));
     const res = await stub.seedResult({ taskId, commit });
-    await stub.postApproval({ resId: res.id, commit });
     merge.setEnabled(cfg, true);
+    await stub.postApproval({ resId: res.id, commit });
     const { c, now } = clock();
     const t0 = c.t;
     await runCycle(cfg, { now });
@@ -777,8 +783,10 @@ test('merge: если master ушёл дальше, при сбое деплоя
     const afterMerge = advanceMaster(repo, addFile('docs/later.txt', 'later\n'), 'later commit');
     assert.ok(isAncestor(repo, mergeSha, afterMerge));
 
-    c.t = t0 + 1001;
-    await runCycle(cfg, { now });
+    for (const dt of [150000, 300000, 450000, 600000]) {
+      c.t = t0 + dt;
+      await runCycle(cfg, { now });
+    }
     assert.strictEqual(masterSha(repo), afterMerge, 'master must not be reverted');
     assert.strictEqual(merge.isEnabled(cfg), false);
     const skipped = stub.mergeOutcomes().find(m => m.meta.outcome === 'rollback-skipped');
@@ -807,9 +815,9 @@ test('merge: перезапуск и сон — состояние сохран�
     const taskId = 'task-restart';
     const commit = makeBranch(repo, taskId, addFile('docs/restart.txt', 'restart\n'));
     const res = await stub.seedResult({ taskId, commit });
+    merge.setEnabled(cfg, true);
     await stub.postApproval({ resId: res.id, commit });
     stub.state.gh.mode = 'pending';
-    merge.setEnabled(cfg, true);
     const { c, now } = clock();
     const t0 = c.t;
     await runCycle(cfg, { now });
@@ -885,4 +893,360 @@ test('cli merge: --on/--off/--status и проверка аргументов --
   r = spawnSync(process.execPath, [script, '--confirm', 'task-x', 'a'.repeat(40)], { env, encoding: 'utf8' });
   assert.strictEqual(r.status, 0, r.stderr);
   assert.match(r.stdout, /confirmed/);
+});
+
+// ===== Тесты правок F1-F6 =====
+
+test('merge F1: health опрашивается первым — успех после дедлайна не откатывает деплой', async () => {
+  const { stub, repo, cfg } = await setup({
+    MERGE_DEPLOY_TIMEOUT_MS: '1000',
+    MERGE_HEALTH_INTERVAL_MS: '100'
+  });
+  try {
+    const taskId = 'f1-health-first';
+    const commit = makeBranch(repo, taskId, addFile('docs/f1-first.txt', 'ok\n'));
+    const res = await stub.seedResult({ taskId, commit });
+    merge.setEnabled(cfg, true);
+    await stub.postApproval({ resId: res.id, commit });
+    const { c, now } = clock();
+    const t0 = c.t;
+    await runCycle(cfg, { now });
+
+    const merged = stub.mergeOutcomes().find(m => m.meta.outcome === 'merged');
+    assert.ok(merged);
+    const mergeSha = merged.meta.merge_sha;
+    const healthBefore = stub.state.health.requests;
+    stub.state.health.body = { ok: true, commit: mergeSha };
+    c.t = t0 + 5000;
+    await runCycle(cfg, { now });
+
+    assert.strictEqual(stub.state.health.requests, healthBefore + 1);
+    assert.strictEqual(stub.mergeOutcomes().filter(m => m.meta.outcome === 'rolled-back').length, 0);
+    assert.strictEqual(masterSha(repo), mergeSha);
+    const task = merge.loadState(cfg).tasks[taskId];
+    assert.strictEqual(task.phase, 'done');
+    assert.strictEqual(task.deployed, true);
+    assert.strictEqual(merge.isEnabled(cfg), true);
+  } finally {
+    await stub.stop();
+  }
+});
+
+test('merge F1: health.commit — потомок mergeSha подтверждает деплой', async () => {
+  const { stub, repo, cfg } = await setup({
+    MERGE_DEPLOY_TIMEOUT_MS: '1000',
+    MERGE_HEALTH_INTERVAL_MS: '100'
+  });
+  try {
+    const taskId = 'f1-descendant';
+    const commit = makeBranch(repo, taskId, addFile('docs/f1-desc.txt', 'desc\n'));
+    const res = await stub.seedResult({ taskId, commit });
+    merge.setEnabled(cfg, true);
+    await stub.postApproval({ resId: res.id, commit });
+    const { c, now } = clock();
+    const t0 = c.t;
+    await runCycle(cfg, { now });
+    const merged = stub.mergeOutcomes().find(m => m.meta.outcome === 'merged');
+    assert.ok(merged);
+    const mergeSha = merged.meta.merge_sha;
+    const descendant = advanceMaster(repo, addFile('docs/f1-next.txt', 'next\n'), 'f1 descendant');
+    assert.ok(isAncestor(repo, mergeSha, descendant));
+    const healthBefore = stub.state.health.requests;
+    stub.state.health.body = { ok: true, commit: descendant };
+    c.t = t0 + 5000;
+    await runCycle(cfg, { now });
+
+    assert.strictEqual(stub.state.health.requests, healthBefore + 1);
+    assert.strictEqual(stub.mergeOutcomes().filter(m => m.meta.outcome === 'rolled-back').length, 0);
+    const task = merge.loadState(cfg).tasks[taskId];
+    assert.strictEqual(task.phase, 'done');
+    assert.strictEqual(task.deployed, true);
+    assert.strictEqual(stub.mergeOutcomes().filter(m => m.meta.outcome === 'merged').length, 1);
+    assert.strictEqual(masterSha(repo), descendant);
+  } finally {
+    await stub.stop();
+  }
+});
+
+test('merge F1: откат только после 5 неудачных опросов за 10 минут; пауза >5 минут сбрасывает счёт', async () => {
+  const { stub, repo, cfg } = await setup({
+    MERGE_DEPLOY_TIMEOUT_MS: '1000',
+    MERGE_HEALTH_INTERVAL_MS: '100'
+  });
+  try {
+    const taskId = 'f1-fail-count';
+    const commit = makeBranch(repo, taskId, addFile('docs/f1-count.txt', 'count\n'));
+    const res = await stub.seedResult({ taskId, commit });
+    merge.setEnabled(cfg, true);
+    await stub.postApproval({ resId: res.id, commit });
+    const { c, now } = clock();
+    const t0 = c.t;
+    await runCycle(cfg, { now });
+    const mergeSha = stub.mergeOutcomes().find(m => m.meta.outcome === 'merged').meta.merge_sha;
+
+    for (const dt of [150000, 300000]) {
+      c.t = t0 + dt;
+      await runCycle(cfg, { now });
+      assert.strictEqual(stub.mergeOutcomes().filter(m => m.meta.outcome === 'rolled-back').length, 0);
+      assert.strictEqual(merge.isEnabled(cfg), true);
+    }
+    // Пауза 10 минут (>5 минут): отсчёт начинается заново с этого опроса.
+    for (const dt of [900000, 1050000, 1200000, 1350000]) {
+      c.t = t0 + dt;
+      await runCycle(cfg, { now });
+      assert.strictEqual(stub.mergeOutcomes().filter(m => m.meta.outcome === 'rolled-back').length, 0);
+      assert.strictEqual(merge.isEnabled(cfg), true);
+    }
+    // 5-й опрос после паузы и ровно 10 минут между первым и последним — откат.
+    c.t = t0 + 1500000;
+    await runCycle(cfg, { now });
+    const rolled = stub.mergeOutcomes().find(m => m.meta.outcome === 'rolled-back');
+    assert.ok(rolled, 'rolled-back expected after 5 failed polls over 10 minutes');
+    assert.strictEqual(masterSha(repo), rolled.meta.revert_sha);
+    assert.notStrictEqual(masterSha(repo), mergeSha);
+    assert.strictEqual(merge.isEnabled(cfg), false);
+  } finally {
+    await stub.stop();
+  }
+});
+
+test('merge F2: перед таймаутом запрашивает check-runs; зелёный результат после таймаута принимается', async () => {
+  const { stub, repo, cfg } = await setup({
+    MERGE_CHECK_INTERVAL_MS: '120000',
+    MERGE_TEST_TIMEOUT_MS: '100000'
+  });
+  try {
+    const taskId = 'f2-green-late';
+    const commit = makeBranch(repo, taskId, addFile('docs/f2-green.txt', 'green\n'));
+    const res = await stub.seedResult({ taskId, commit });
+    merge.setEnabled(cfg, true);
+    await stub.postApproval({ resId: res.id, commit });
+    stub.state.gh.mode = 'pending';
+    const { c, now } = clock();
+    const t0 = c.t;
+    await runCycle(cfg, { now });
+    assert.strictEqual(stub.state.gh.requests.length, 1);
+    assert.strictEqual(merge.loadState(cfg).tasks[taskId].phase, 'awaiting_checks');
+
+    stub.state.gh.mode = 'success';
+    c.t = t0 + 100001;
+    await runCycle(cfg, { now });
+    assert.strictEqual(stub.state.gh.requests.length, 2, 'check-runs must be requested before timeout rejection');
+    const merged = stub.mergeOutcomes().find(m => m.meta.outcome === 'merged');
+    assert.ok(merged, 'green check must be accepted regardless of deadline');
+    assert.strictEqual(stub.mergeOutcomes().filter(m => m.meta.outcome === 'rejected').length, 0);
+    assert.strictEqual(masterSha(repo), merged.meta.merge_sha);
+  } finally {
+    await stub.stop();
+  }
+});
+
+test('merge F2: после паузы воркера таймаут ждёт ещё 10 минут наблюдения', async () => {
+  const { stub, repo, cfg } = await setup({
+    MERGE_CHECK_INTERVAL_MS: '60000',
+    MERGE_TEST_TIMEOUT_MS: '100000'
+  });
+  try {
+    const taskId = 'f2-pause';
+    const commit = makeBranch(repo, taskId, addFile('docs/f2-pause.txt', 'pause\n'));
+    const res = await stub.seedResult({ taskId, commit });
+    merge.setEnabled(cfg, true);
+    const approval = await stub.postApproval({ resId: res.id, commit });
+    stub.state.gh.mode = 'missing';
+    const { c, now } = clock();
+    const t0 = c.t;
+    await runCycle(cfg, { now });
+    assert.strictEqual(stub.state.gh.requests.length, 1);
+
+    const wake = t0 + 20 * 60 * 1000;
+    c.t = wake;
+    await runCycle(cfg, { now });
+    assert.strictEqual(stub.state.gh.requests.length, 2, 'health-check request after pause still happens');
+    assert.strictEqual(stub.mergeOutcomes().filter(m => m.meta.outcome === 'rejected').length, 0);
+    assert.strictEqual(merge.loadState(cfg).tasks[taskId].phase, 'awaiting_checks');
+
+    for (const dt of [240000, 480000]) {
+      c.t = wake + dt;
+      await runCycle(cfg, { now });
+      assert.strictEqual(stub.mergeOutcomes().filter(m => m.meta.outcome === 'rejected').length, 0);
+      assert.strictEqual(merge.loadState(cfg).tasks[taskId].phase, 'awaiting_checks');
+    }
+    c.t = wake + 600000;
+    await runCycle(cfg, { now });
+    const rejected = stub.mergeOutcomes().find(m => m.meta.outcome === 'rejected');
+    assert.ok(rejected, 'timeout after another 10 minutes of observation expected');
+    assert.strictEqual(rejected.parent_id, approval.id);
+    assert.match(rejected.text, /нет результата check|test/i);
+    assert.strictEqual(remoteRefSha(repo, `refs/heads/merge/${taskId}`), null);
+  } finally {
+    await stub.stop();
+  }
+});
+
+test('merge F3: пока задача deploying, другие одобрения ждут и не пушатся в master', async () => {
+  const { stub, repo, cfg } = await setup({ MERGE_HEALTH_INTERVAL_MS: '100' });
+  try {
+    const taskA = 'f3-a';
+    const taskB = 'f3-b';
+    const commitA = makeBranch(repo, taskA, addFile('docs/f3-a.txt', 'a\n'));
+    const commitB = makeBranch(repo, taskB, addFile('docs/f3-b.txt', 'b\n'));
+    const resA = await stub.seedResult({ taskId: taskA, commit: commitA });
+    const resB = await stub.seedResult({ taskId: taskB, commit: commitB });
+    merge.setEnabled(cfg, true);
+    await stub.postApproval({ resId: resA.id, commit: commitA });
+    await stub.postApproval({ resId: resB.id, commit: commitB });
+    const { c, now } = clock();
+    const t0 = c.t;
+    await runCycle(cfg, { now });
+
+    let merged = stub.mergeOutcomes().filter(m => m.meta.outcome === 'merged');
+    assert.strictEqual(merged.length, 1, 'only one merge at a time');
+    const stateA = merge.loadState(cfg).tasks[taskA];
+    assert.ok(stateA);
+    assert.strictEqual(stateA.phase, 'deploying');
+    assert.strictEqual(masterSha(repo), stateA.mergeSha);
+    const stateAfterFirst = merge.loadState(cfg);
+    assert.ok(!stateAfterFirst.tasks[taskB] || stateAfterFirst.tasks[taskB].phase !== 'done');
+
+    // Пока A всё ещё deploying, повторный цикл не должен пушить B.
+    c.t = t0 + 1000;
+    await runCycle(cfg, { now });
+    assert.strictEqual(masterSha(repo), stateA.mergeSha);
+    assert.strictEqual(stub.mergeOutcomes().filter(m => m.meta.outcome === 'merged').length, 1);
+
+    // A подтвердился — теперь B может слиться.
+    stub.state.health.body = { ok: true, commit: stateA.mergeSha };
+    c.t = t0 + 2000;
+    await runCycle(cfg, { now });
+    assert.strictEqual(merge.loadState(cfg).tasks[taskA].phase, 'done');
+    merged = stub.mergeOutcomes().filter(m => m.meta.outcome === 'merged');
+    assert.strictEqual(merged.length, 2);
+    const stateB = merge.loadState(cfg).tasks[taskB];
+    assert.ok(stateB);
+    assert.strictEqual(masterSha(repo), stateB.mergeSha);
+  } finally {
+    await stub.stop();
+  }
+});
+
+test('cli merge F4: CODE_STATE_DIR из --env/EnvironmentFile, ошибка без него, секреты не печатаются', () => {
+  const script = path.join(ROOT, 'scripts', 'hub-merge.js');
+  const tmpHome = fs.mkdtempSync(path.join(TMP, 'f4-home-'));
+  const secret = 'SECRET_F4_VALUE_DO_NOT_PRINT';
+  const baseEnv = { ...process.env, HOME: tmpHome };
+  delete baseEnv.CODE_STATE_DIR;
+
+  let r = spawnSync(process.execPath, [script, '--status'], { env: baseEnv, encoding: 'utf8' });
+  assert.notStrictEqual(r.status, 0, 'CLI must fail when CODE_STATE_DIR cannot be determined');
+  assert.match(r.stderr, /CODE_STATE_DIR/);
+  assert.strictEqual(fs.existsSync(path.join(tmpHome, '.local', 'state', 'hub-worker')), false);
+
+  const stateA = path.join(TMP, 'f4-env-state-');
+  fs.mkdirSync(stateA);
+  const envFile = path.join(TMP, 'f4-worker.env');
+  fs.writeFileSync(envFile, `CODE_STATE_DIR=${stateA}\nHUB_API_KEY=${secret}\n`);
+  r = spawnSync(process.execPath, [script, '--env', envFile, '--on'], { env: baseEnv, encoding: 'utf8' });
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.ok(r.stdout.includes(stateA), 'used state dir must be printed');
+  assert.ok(!r.stdout.includes(secret) && !r.stderr.includes(secret));
+  assert.ok(fs.existsSync(path.join(stateA, 'merge-enabled')));
+
+  r = spawnSync(process.execPath, [script, '--env', envFile, '--status'], { env: baseEnv, encoding: 'utf8' });
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.match(r.stdout, /auto-merge: on/);
+  assert.ok(r.stdout.includes(stateA));
+  assert.ok(!r.stdout.includes(secret) && !r.stderr.includes(secret));
+
+  const stateB = path.join(TMP, 'f4-service-state-');
+  fs.mkdirSync(stateB);
+  const serviceEnv = path.join(TMP, 'f4-service.env');
+  fs.writeFileSync(serviceEnv, `CODE_STATE_DIR=${stateB}\nHUB_API_KEY=${secret}\n`);
+  const binDir = path.join(TMP, 'f4-bin-');
+  fs.mkdirSync(binDir);
+  const fakeSystemctl = path.join(binDir, 'systemctl');
+  fs.writeFileSync(
+    fakeSystemctl,
+    `#!/bin/sh\necho "[Service]"\necho "EnvironmentFile=-${serviceEnv}"\n`,
+    { mode: 0o755 }
+  );
+  const svcEnv = { ...baseEnv, PATH: binDir + path.delimiter + (process.env.PATH || '') };
+  r = spawnSync(process.execPath, [script, '--off'], { env: svcEnv, encoding: 'utf8' });
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.ok(r.stdout.includes(stateB), 'EnvironmentFile state dir must be used and printed');
+  assert.ok(!r.stdout.includes(secret) && !r.stderr.includes(secret));
+
+  r = spawnSync(process.execPath, [script, '--status'], { env: svcEnv, encoding: 'utf8' });
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.ok(r.stdout.includes(stateB));
+});
+
+test('merge F5: временная ошибка fetch/clone не отклоняет одобрение — повтор в следующем цикле', async () => {
+  const { stub, repo, stateDir, cfg } = await setup();
+  try {
+    const taskId = 'f5-transient';
+    const commit = makeBranch(repo, taskId, addFile('docs/f5.txt', 'retry\n'));
+    const res = await stub.seedResult({ taskId, commit });
+    const badUrl = path.join(TMP, `f5-missing-${Date.now()}.git`);
+    const cfgBad = makeCfg(stub, repo, stateDir, {
+      CODE_REPO_URL: badUrl,
+      CODE_REPO_PUSH_URL: badUrl
+    });
+    merge.setEnabled(cfgBad, true);
+    const approval = await stub.postApproval({ resId: res.id, commit });
+    const { c, now } = clock();
+    await runCycle(cfgBad, { now });
+
+    let state = merge.loadState(cfgBad);
+    assert.strictEqual(state.handledApprovals[approval.id], undefined, 'transient error must not be final rejection');
+    assert.strictEqual(stub.mergeOutcomes().filter(m => m.meta.outcome === 'rejected').length, 0);
+    assert.strictEqual(masterSha(repo), repo.base);
+
+    c.t += 1000;
+    const cfgGood = makeCfg(stub, repo, stateDir);
+    await runCycle(cfgGood, { now });
+    const merged = stub.mergeOutcomes().find(m => m.meta.outcome === 'merged');
+    assert.ok(merged, 'approval must be processed after transient error recovered');
+    assert.strictEqual(masterSha(repo), merged.meta.merge_sha);
+    state = merge.loadState(cfgGood);
+    assert.strictEqual(state.tasks[taskId].phase, 'deploying');
+  } finally {
+    await stub.stop();
+  }
+});
+
+test('merge F6: --on запоминает время включения и не обрабатывает более старые одобрения', async () => {
+  const { stub, repo, stateDir, cfg } = await setup();
+  try {
+    const script = path.join(ROOT, 'scripts', 'hub-merge.js');
+    const oldTask = 'f6-old';
+    const oldCommit = makeBranch(repo, oldTask, addFile('docs/f6-old.txt', 'old\n'));
+    const oldRes = await stub.seedResult({ taskId: oldTask, commit: oldCommit });
+    const oldApproval = await stub.postApproval({ resId: oldRes.id, commit: oldCommit });
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const cli = spawnSync(process.execPath, [script, '--on'], {
+      env: { ...process.env, CODE_STATE_DIR: stateDir },
+      encoding: 'utf8'
+    });
+    assert.strictEqual(cli.status, 0, cli.stderr + cli.stdout);
+
+    const newTask = 'f6-new';
+    const newCommit = makeBranch(repo, newTask, addFile('docs/f6-new.txt', 'new\n'));
+    const newRes = await stub.seedResult({ taskId: newTask, commit: newCommit });
+    const newApproval = await stub.postApproval({ resId: newRes.id, commit: newCommit });
+    const { now } = clock();
+    await runCycle(cfg, { now });
+
+    const merged = stub.mergeOutcomes().filter(m => m.meta.outcome === 'merged');
+    assert.strictEqual(merged.length, 1);
+    assert.strictEqual(merged[0].parent_id, newApproval.id);
+    const state = merge.loadState(cfg);
+    assert.strictEqual(state.tasks[oldTask], undefined, 'approval created before --on must be ignored');
+    assert.ok(state.tasks[newTask]);
+    assert.strictEqual(stub.mergeOutcomes().filter(m =>
+      m.meta.outcome === 'rejected' && m.parent_id === oldApproval.id
+    ).length, 0);
+    assert.strictEqual(masterSha(repo), merged[0].meta.merge_sha);
+  } finally {
+    await stub.stop();
+  }
 });

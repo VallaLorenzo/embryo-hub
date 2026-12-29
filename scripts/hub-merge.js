@@ -27,6 +27,12 @@ const DEFAULTS = {
   gitTimeoutMs: 120 * 1000
 };
 
+const WORKER_PAUSE_MS = 5 * 60 * 1000;
+const DEPLOY_FAILURE_MIN_POLLS = 5;
+const DEPLOY_FAILURE_MIN_SPAN_MS = 10 * 60 * 1000;
+const CHECK_PAUSE_OBSERVATION_MS = 10 * 60 * 1000;
+const MAX_TRANSIENT_RETRIES = 5;
+
 // Базовый список защищённых путей (не сокращается настройками/сообщениями).
 const DEFAULT_PROTECTED_PATHS = [
   'scripts/**',
@@ -210,8 +216,22 @@ function setEnabled(cfg, on) {
   }
 }
 
+function readEnabledAt(cfg) {
+  try {
+    const raw = fs.readFileSync(cfg.enabledFile, 'utf8');
+    const m = String(raw).match(/\d{4}-\d{2}-\d{2}T[^\s]+/);
+    if (m) {
+      const t = Date.parse(m[0]);
+      if (Number.isFinite(t)) return t;
+    }
+    return fs.statSync(cfg.enabledFile).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
 function emptyState() {
-  return { version: 1, tasks: {}, outcomes: {}, handledApprovals: {} };
+  return { version: 1, tasks: {}, outcomes: {}, handledApprovals: {}, transientRetries: {} };
 }
 
 function loadState(cfg) {
@@ -229,6 +249,7 @@ function loadState(cfg) {
   if (!parsed.tasks || typeof parsed.tasks !== 'object') parsed.tasks = {};
   if (!parsed.outcomes || typeof parsed.outcomes !== 'object') parsed.outcomes = {};
   if (!parsed.handledApprovals || typeof parsed.handledApprovals !== 'object') parsed.handledApprovals = {};
+  if (!parsed.transientRetries || typeof parsed.transientRetries !== 'object') parsed.transientRetries = {};
   return parsed;
 }
 
@@ -566,29 +587,65 @@ function revParse(cfg, repoDir, ref) {
   return /^[0-9a-f]{40}$/.test(sha) ? sha : null;
 }
 
+function isMissingRemoteRefText(res) {
+  const text = `${(res && res.stderr) || ''} ${(res && res.stdout) || ''}`;
+  return /couldn't find remote ref|could not find remote ref|no such remote ref/i.test(text);
+}
+
 function fetchRemoteRefs(cfg, repoDir, { taskId = null, mergeRef = false } = {}) {
   const url = cfg.repoPushUrl || cfg.repoUrl;
-  const specs = ['+refs/heads/master:refs/hub-merge/master'];
+  const masterSpec = '+refs/heads/master:refs/hub-merge/master';
+  const specs = [masterSpec];
   if (taskId) specs.push(`+refs/heads/agent/${taskId}:refs/hub-merge/agent/${taskId}`);
   const f = runGit(cfg, [
     '-C', repoDir, '-c', 'core.hooksPath=/dev/null',
     'fetch', '--quiet', '--no-tags', url, ...specs
   ], { withSsh: true });
-  if (!f.ok) return { ok: false, error: gitFailureText(f) };
+  if (!f.ok) {
+    if (!isMissingRemoteRefText(f)) return { ok: false, error: gitFailureText(f) };
+    // Отсутствующая ветка (например, agent/<taskid>) — не сетевая ошибка.
+    // Master при этом всё равно нужно получить отдельно.
+    const fm = runGit(cfg, [
+      '-C', repoDir, '-c', 'core.hooksPath=/dev/null',
+      'fetch', '--quiet', '--no-tags', url, masterSpec
+    ], { withSsh: true });
+    if (!fm.ok) return { ok: false, error: gitFailureText(fm) };
+    let mergeSha = null;
+    let mergeFetchOk = null;
+    if (taskId && mergeRef) {
+      const m = runGit(cfg, [
+        '-C', repoDir, '-c', 'core.hooksPath=/dev/null',
+        'fetch', '--quiet', '--no-tags', url,
+        `+refs/heads/merge/${taskId}:refs/hub-merge/merge/${taskId}`
+      ], { withSsh: true });
+      mergeFetchOk = m.ok || isMissingRemoteRefText(m);
+      if (m.ok) mergeSha = revParse(cfg, repoDir, `refs/hub-merge/merge/${taskId}`);
+    }
+    return {
+      ok: true,
+      masterSha: revParse(cfg, repoDir, 'refs/hub-merge/master'),
+      branchSha: taskId ? revParse(cfg, repoDir, `refs/hub-merge/agent/${taskId}`) : null,
+      mergeSha,
+      mergeFetchOk
+    };
+  }
   let mergeSha = null;
+  let mergeFetchOk = null;
   if (taskId && mergeRef) {
     const m = runGit(cfg, [
       '-C', repoDir, '-c', 'core.hooksPath=/dev/null',
       'fetch', '--quiet', '--no-tags', url,
       `+refs/heads/merge/${taskId}:refs/hub-merge/merge/${taskId}`
     ], { withSsh: true });
+    mergeFetchOk = m.ok || isMissingRemoteRefText(m);
     if (m.ok) mergeSha = revParse(cfg, repoDir, `refs/hub-merge/merge/${taskId}`);
   }
   return {
     ok: true,
     masterSha: revParse(cfg, repoDir, 'refs/hub-merge/master'),
     branchSha: taskId ? revParse(cfg, repoDir, `refs/hub-merge/agent/${taskId}`) : null,
-    mergeSha
+    mergeSha,
+    mergeFetchOk
   };
 }
 
@@ -654,7 +711,12 @@ function createCandidate(cfg, taskId, approvedCommit, { push = true, log } = {})
     repoDir = initRepo(cfg);
     const fetched = fetchRemoteRefs(cfg, repoDir, { taskId });
     if (!fetched.ok) {
-      return { ok: false, code: 'branch-missing', reason: `не удалось получить master/agent/${taskId}: ${fetched.error}` };
+      return {
+        ok: false,
+        code: 'fetch-failed',
+        transient: true,
+        reason: `не удалось получить master/agent/${taskId}: ${fetched.error}`
+      };
     }
     const masterSha = fetched.masterSha;
     const branchSha = fetched.branchSha;
@@ -676,7 +738,7 @@ function createCandidate(cfg, taskId, approvedCommit, { push = true, log } = {})
       'checkout', '--quiet', '--detach', '--force', masterSha
     ]);
     if (!checkout.ok) {
-      return { ok: false, code: 'git-error', masterSha, branchSha, reason: `checkout master: ${gitFailureText(checkout)}` };
+      return { ok: false, code: 'git-error', transient: true, masterSha, branchSha, reason: `checkout master: ${gitFailureText(checkout)}` };
     }
     runGit(cfg, ['-C', repoDir, '-c', 'core.hooksPath=/dev/null', 'reset', '--hard', '--quiet', masterSha]);
     runGit(cfg, ['-C', repoDir, '-c', 'core.hooksPath=/dev/null', 'clean', '-ffdx', '--quiet']);
@@ -704,14 +766,14 @@ function createCandidate(cfg, taskId, approvedCommit, { push = true, log } = {})
     }
     const candidateSha = revParse(cfg, repoDir, 'HEAD');
     if (!candidateSha) {
-      return { ok: false, code: 'git-error', masterSha, branchSha, reason: 'не удалось определить sha кандидата' };
+      return { ok: false, code: 'git-error', transient: true, masterSha, branchSha, reason: 'не удалось определить sha кандидата' };
     }
     const diff = runGit(cfg, [
       '-C', repoDir, '-c', 'core.hooksPath=/dev/null',
       'diff', '--name-only', '--no-renames', '-z', masterSha, candidateSha
     ]);
     if (!diff.ok) {
-      return { ok: false, code: 'git-error', masterSha, branchSha, candidateSha, reason: `git diff: ${gitFailureText(diff)}` };
+      return { ok: false, code: 'git-error', transient: true, masterSha, branchSha, candidateSha, reason: `git diff: ${gitFailureText(diff)}` };
     }
     const changedPaths = diff.stdout.split('\0').filter(Boolean);
     const protectedPaths = changedPaths.filter(p => isProtectedPath(p, cfg.protectedPatterns));
@@ -733,6 +795,7 @@ function createCandidate(cfg, taskId, approvedCommit, { push = true, log } = {})
         return {
           ok: false,
           code: 'push-failed',
+          transient: true,
           masterSha,
           branchSha,
           candidateSha,
@@ -752,7 +815,7 @@ function createCandidate(cfg, taskId, approvedCommit, { push = true, log } = {})
       repoDir
     };
   } catch (err) {
-    return { ok: false, code: 'git-error', reason: formatError(err) };
+    return { ok: false, code: 'git-error', transient: true, reason: formatError(err) };
   }
 }
 
@@ -821,6 +884,23 @@ async function fetchHealth(cfg) {
     return { ok: res.ok, status: res.status, json: res.json };
   } catch (err) {
     return { ok: false, status: null, json: null, error: formatError(err) };
+  }
+}
+
+function isHealthCommitDescendant(cfg, mergeSha, healthCommit) {
+  const merge = String(mergeSha || '').toLowerCase();
+  const commit = String(healthCommit || '').toLowerCase();
+  if (!isFullSha(merge) || !isFullSha(commit)) return false;
+  if (merge === commit) return true;
+  try {
+    const repoDir = initRepo(cfg);
+    const fetched = fetchRemoteRefs(cfg, repoDir, {});
+    if (!fetched.ok) return false;
+    const exists = runGit(cfg, ['-C', repoDir, 'cat-file', '-e', `${commit}^{commit}`]);
+    if (!exists.ok) return false;
+    return runGit(cfg, ['-C', repoDir, 'merge-base', '--is-ancestor', merge, commit]).ok;
+  } catch {
+    return false;
   }
 }
 
@@ -945,6 +1025,11 @@ function enterDeploying(cfg, state, task, { nowMs, log, repoDir }) {
   task.mergedAt = mergedAt;
   task.nextHealthAt = task.nextHealthAt || mergedAt;
   task.deployDeadlineAt = task.deployDeadlineAt || (mergedAt + cfg.deployTimeoutMs);
+  task.healthFailCount = 0;
+  task.healthFailFirstAt = null;
+  task.healthFailLastAt = null;
+  task.lastHealthAt = null;
+  task.pushRetries = 0;
   task.mergeRefPushed = false;
   queueOutcome(cfg, state, `merged:${task.approvalId}:${task.candidateSha}`, {
     parent_id: task.approvalId,
@@ -983,7 +1068,6 @@ function rebuildAfterMasterMoved(cfg, state, taskId, { nowMs, log, nowIso }) {
     });
     return { transitioned: true };
   }
-  task.rebuilds = (task.rebuilds || 0) + 1;
   try {
     const repoDir = initRepo(cfg);
     deleteMergeRef(cfg, taskId, repoDir, log);
@@ -992,7 +1076,23 @@ function rebuildAfterMasterMoved(cfg, state, taskId, { nowMs, log, nowIso }) {
   }
   const c = createCandidate(cfg, taskId, task.commit, { push: true, log });
   if (!c.ok) {
+    if (c.transient) {
+      const n = (task.candidateRetries || 0) + 1;
+      task.candidateRetries = n;
+      if (n > MAX_TRANSIENT_RETRIES) {
+        rejectTask(cfg, state, taskId, {
+          key: `rejected:${task.approvalId}`,
+          reason: `после ухода master пересборка кандидата не удалась после ${n} попыток: ${c.reason}`,
+          log,
+          nowIso
+        });
+        return { transitioned: true };
+      }
+      log(`merge: временная ошибка пересборки ${taskId} (${n}/${MAX_TRANSIENT_RETRIES}): ${c.reason}`);
+      return { transitioned: false, retry: true };
+    }
     if (c.code === 'needs_confirm') {
+      task.rebuilds = (task.rebuilds || 0) + 1;
       task.phase = 'waiting_confirm';
       task.protectedPaths = c.protectedPaths || [];
       task.masterSha = c.masterSha || task.masterSha;
@@ -1021,12 +1121,17 @@ function rebuildAfterMasterMoved(cfg, state, taskId, { nowMs, log, nowIso }) {
     });
     return { transitioned: true };
   }
+  task.rebuilds = (task.rebuilds || 0) + 1;
   task.masterSha = c.masterSha;
   task.branchSha = c.branchSha;
   task.candidateSha = c.candidateSha;
   task.protectedPaths = c.protectedPaths || [];
   task.phase = 'awaiting_checks';
   task.mergeRefPushed = true;
+  task.candidateRetries = 0;
+  task.fetchRetries = 0;
+  task.pushRetries = 0;
+  task.checkRetries = 0;
   task.checksStartedAt = nowMs;
   task.lastCheckAt = null;
   task.nextCheckAt = nowMs;
@@ -1036,15 +1141,40 @@ function rebuildAfterMasterMoved(cfg, state, taskId, { nowMs, log, nowIso }) {
   return { transitioned: true, continue: true };
 }
 
+function hasActiveDeployment(state, exceptTaskId = null) {
+  for (const [id, task] of Object.entries((state && state.tasks) || {})) {
+    if (id === exceptTaskId || !task) continue;
+    if (task.phase === 'deploying' || task.phase === 'rolling_back') return true;
+  }
+  return false;
+}
+
 async function advanceMergeMaster(cfg, state, taskId, { nowMs, log, nowIso }) {
   const task = state.tasks[taskId];
   if (!task) return { transitioned: false };
+  if (hasActiveDeployment(state, taskId)) {
+    if (log) log(`merge: ${taskId} ждёт завершения деплоя/отката другой задачи`);
+    return { transitioned: false, waiting: true };
+  }
   const repoDir = initRepo(cfg);
   const fetched = fetchRemoteRefs(cfg, repoDir, { taskId, mergeRef: true });
-  if (!fetched.ok || !fetched.masterSha) {
-    if (log) log(`merge: fetch перед слиянием ${taskId} не удался: ${fetched.error || 'нет master'}`);
-    return { transitioned: false };
+  if (!fetched.ok || !fetched.masterSha || fetched.mergeFetchOk === false) {
+    const n = (task.fetchRetries || 0) + 1;
+    task.fetchRetries = n;
+    const why = fetched.error || (fetched.mergeFetchOk === false ? `не удалось получить refs/heads/merge/${taskId}` : 'нет master');
+    if (log) log(`merge: fetch перед слиянием ${taskId} не удался (${n}/${MAX_TRANSIENT_RETRIES}): ${why}`);
+    if (n > MAX_TRANSIENT_RETRIES) {
+      rejectTask(cfg, state, taskId, {
+        key: `rejected:${task.approvalId}`,
+        reason: `fetch перед слиянием не удался после ${n} попыток: ${why}`,
+        log,
+        nowIso
+      });
+      return { transitioned: true };
+    }
+    return { transitioned: false, retry: true };
   }
+  task.fetchRetries = 0;
   const currentMaster = fetched.masterSha;
   const remoteMerge = fetched.mergeSha;
   const candidateSha = task.candidateSha;
@@ -1108,13 +1238,22 @@ async function advanceMergeMaster(cfg, state, taskId, { nowMs, log, nowIso }) {
   if (masterAfter && masterAfter !== task.masterSha) {
     return rebuildAfterMasterMoved(cfg, state, taskId, { nowMs, log, nowIso });
   }
-  rejectTask(cfg, state, taskId, {
-    key: `rejected:${task.approvalId}`,
-    reason: `git push в master не удался: ${gitFailureText(push)}`,
-    log,
-    nowIso
-  });
-  return { transitioned: true };
+  const n = (task.pushRetries || 0) + 1;
+  task.pushRetries = n;
+  const why = gitFailureText(push);
+  if (n > MAX_TRANSIENT_RETRIES) {
+    rejectTask(cfg, state, taskId, {
+      key: `rejected:${task.approvalId}`,
+      reason: `git push в master не удался после ${n} попыток: ${why}`,
+      log,
+      nowIso
+    });
+    return { transitioned: true };
+  }
+  if (log) log(`merge: git push в master не удался (${n}/${MAX_TRANSIENT_RETRIES}), повторим: ${why}`);
+  task.phase = 'ready_merge';
+  task.mergeAttemptAt = null;
+  return { transitioned: false, retry: true };
 }
 
 function pushRollbackCommit(cfg, state, taskId, { nowMs, log, nowIso, repoDir }) {
@@ -1369,39 +1508,77 @@ function resumeRollback(cfg, state, taskId, { nowMs, log, nowIso }) {
 async function advanceDeploy(cfg, state, taskId, { nowMs, nowIso, log }) {
   const task = state.tasks[taskId];
   if (!task || task.phase !== 'deploying') return;
-  if (nowMs >= task.deployDeadlineAt) {
-    failDeployAndRollback(cfg, state, taskId, {
-      nowMs,
-      nowIso,
-      log,
-      reason: `health не подтвердил commit=${task.mergeSha} за ${cfg.deployTimeoutMs} мс`
-    });
-    return;
-  }
-  if (nowMs < (task.nextHealthAt || 0)) return;
+  const prevPollAt = typeof task.lastHealthAt === 'number' ? task.lastHealthAt : null;
+  const deployDeadlineAt = Number(task.deployDeadlineAt || 0);
+  const deadlinePollDue = nowMs >= deployDeadlineAt && (prevPollAt === null || prevPollAt < deployDeadlineAt);
+  if (nowMs < (task.nextHealthAt || 0) && !deadlinePollDue) return;
   // Сохраняем расписание опроса до сетевого вызова.
   task.lastHealthAt = nowMs;
   task.nextHealthAt = nowMs + cfg.healthIntervalMs;
   saveState(cfg, state);
   const h = await fetchHealth(cfg);
   const commit = h.json && typeof h.json.commit === 'string' ? h.json.commit.toLowerCase() : null;
-  if (h.ok && h.json && h.json.ok === true && commit === String(task.mergeSha).toLowerCase()) {
+  const mergeSha = String(task.mergeSha || '').toLowerCase();
+  let healthy = false;
+  if (h.ok && h.json && h.json.ok === true && commit) {
+    if (commit === mergeSha) {
+      healthy = true;
+    } else if (isFullSha(commit) && isHealthCommitDescendant(cfg, mergeSha, commit)) {
+      healthy = true;
+    }
+  }
+  if (healthy) {
     task.phase = 'done';
     task.deployed = true;
     task.finishedAt = nowIso;
     task.deployedAt = nowMs;
+    task.deployedCommit = commit;
+    task.healthFailCount = 0;
+    task.healthFailFirstAt = null;
+    task.healthFailLastAt = null;
     return;
   }
   task.lastHealthError = h.ok
     ? `ok=${h.json && h.json.ok}, commit=${h.json && h.json.commit}`
     : (h.error || `HTTP ${h.status}`);
   task.lastHealthErrorAt = nowIso;
+
+  if (prevPollAt !== null && nowMs - prevPollAt > WORKER_PAUSE_MS) {
+    task.healthFailCount = 0;
+    task.healthFailFirstAt = null;
+    task.healthFailLastAt = null;
+  }
+  if (!task.healthFailCount) {
+    task.healthFailCount = 1;
+    task.healthFailFirstAt = nowMs;
+  } else {
+    task.healthFailCount += 1;
+  }
+  task.healthFailLastAt = nowMs;
+
+  const failedPolls = task.healthFailCount || 0;
+  const firstAt = task.healthFailFirstAt;
+  const lastAt = task.healthFailLastAt;
+  const spanMs = (typeof firstAt === 'number' && typeof lastAt === 'number') ? (lastAt - firstAt) : 0;
+  if (failedPolls >= DEPLOY_FAILURE_MIN_POLLS && spanMs >= DEPLOY_FAILURE_MIN_SPAN_MS) {
+    failDeployAndRollback(cfg, state, taskId, {
+      nowMs,
+      nowIso,
+      log,
+      reason: `health не подтвердил commit=${task.mergeSha}: ${failedPolls} неудачных опросов за ${spanMs} мс`
+    });
+  }
 }
 
 // ===== Приём одобрений =====
 
 async function admitApproval(cfg, state, approval, critiques, { nowMs, nowIso, log }) {
+  const retryKey = `approval:${approval.id}`;
+  const clearTransient = () => {
+    if (state.transientRetries) delete state.transientRetries[retryKey];
+  };
   const rejectApproval = (reason, decision = 'rejected') => {
+    clearTransient();
     state.handledApprovals[approval.id] = {
       taskId: null,
       approvalId: approval.id,
@@ -1422,6 +1599,16 @@ async function admitApproval(cfg, state, approval, critiques, { nowMs, nowIso, l
       }
     });
     return { accepted: false, taskId: null, reason };
+  };
+  const transientFailure = (what, reason) => {
+    const n = Number((state.transientRetries && state.transientRetries[retryKey]) || 0) + 1;
+    if (!state.transientRetries) state.transientRetries = {};
+    state.transientRetries[retryKey] = n;
+    if (n > MAX_TRANSIENT_RETRIES) {
+      return rejectApproval(`${what} после ${n} попыток: ${reason}`);
+    }
+    log(`merge: временная ошибка для одобрения ${approval.id} (${n}/${MAX_TRANSIENT_RETRIES}): ${reason}`);
+    return { accepted: false, retry: true, transient: true, reason };
   };
 
   if (!validReviewer(cfg, approval)) {
@@ -1452,7 +1639,7 @@ async function admitApproval(cfg, state, approval, critiques, { nowMs, nowIso, l
     thread = await hubGetThread(cfg, approval.parent_id);
   } catch (err) {
     log(`merge: не удалось получить результат ${approval.parent_id}: ${formatError(err)}`);
-    return { accepted: false, retry: true };
+    return transientFailure(`не удалось получить результат ${approval.parent_id}`, formatError(err));
   }
   if (!thread) return rejectApproval(`результат ${approval.parent_id} не найден`);
   const result = findMessageInThread(thread, approval.parent_id);
@@ -1500,7 +1687,11 @@ async function admitApproval(cfg, state, approval, critiques, { nowMs, nowIso, l
 
   const cand = createCandidate(cfg, taskId, commitLower, { push: true, log });
   if (!cand.ok) {
+    if (cand.transient) {
+      return transientFailure('не удалось подготовить кандидата', cand.reason);
+    }
     if (cand.code === 'needs_confirm') {
+      clearTransient();
       const task = {
         taskId,
         approvalId: approval.id,
@@ -1517,6 +1708,7 @@ async function admitApproval(cfg, state, approval, critiques, { nowMs, nowIso, l
         candidateSha: cand.candidateSha || null,
         mergeRefPushed: false,
         rebuilds: 0,
+        candidateRetries: 0,
         createdAt: nowIso
       };
       state.tasks[taskId] = task;
@@ -1546,6 +1738,7 @@ async function admitApproval(cfg, state, approval, critiques, { nowMs, nowIso, l
     return { accepted: false, taskId, reason: cand.reason };
   }
 
+  clearTransient();
   const task = {
     taskId,
     approvalId: approval.id,
@@ -1562,6 +1755,10 @@ async function admitApproval(cfg, state, approval, critiques, { nowMs, nowIso, l
     protectedPaths: cand.protectedPaths || [],
     mergeRefPushed: true,
     rebuilds: 0,
+    candidateRetries: 0,
+    checkRetries: 0,
+    fetchRetries: 0,
+    pushRetries: 0,
     checksStartedAt: nowMs,
     lastCheckAt: null,
     nextCheckAt: nowMs,
@@ -1604,6 +1801,23 @@ async function advanceTaskLoop(cfg, state, taskId, critiques, { nowFn, log }) {
       if (!isConfirmed(cfg, taskId, task.commit)) return;
       const c = createCandidate(cfg, taskId, task.commit, { push: true, log });
       if (!c.ok) {
+        if (c.transient) {
+          const n = (task.candidateRetries || 0) + 1;
+          task.candidateRetries = n;
+          task.lastCandidateError = c.reason;
+          if (n > MAX_TRANSIENT_RETRIES) {
+            rejectTask(cfg, state, taskId, {
+              key: `rejected:${task.approvalId}`,
+              reason: `${c.reason} (после ${n} попыток)`,
+              log,
+              nowIso
+            });
+          } else {
+            log(`merge: временная ошибка подготовки ${taskId} (${n}/${MAX_TRANSIENT_RETRIES}): ${c.reason}`);
+          }
+          saveState(cfg, state);
+          return;
+        }
         if (c.code === 'needs_confirm') return;
         rejectTask(cfg, state, taskId, {
           key: `rejected:${task.approvalId}`,
@@ -1614,6 +1828,7 @@ async function advanceTaskLoop(cfg, state, taskId, critiques, { nowFn, log }) {
         saveState(cfg, state);
         return;
       }
+      task.candidateRetries = 0;
       task.masterSha = c.masterSha;
       task.branchSha = c.branchSha;
       task.candidateSha = c.candidateSha;
@@ -1625,39 +1840,60 @@ async function advanceTaskLoop(cfg, state, taskId, critiques, { nowFn, log }) {
       task.nextCheckAt = nowMs;
       task.checksDeadlineAt = nowMs + cfg.checkTimeoutMs;
       task.checksPassedAt = null;
+      task.checkRetries = 0;
       saveState(cfg, state);
       continue;
     }
 
     if (task.phase === 'awaiting_checks') {
-      if (nowMs >= task.checksDeadlineAt) {
-        rejectTask(cfg, state, taskId, {
-          key: `rejected:${task.approvalId}:timeout`,
-          reason: `нет результата check "test" от github-actions за ${cfg.checkTimeoutMs} мс`,
-          log,
-          nowIso
-        });
-        saveState(cfg, state);
-        return;
+      const deadlineReached = nowMs >= Number(task.checksDeadlineAt || 0);
+      const pollDue = nowMs >= Number(task.nextCheckAt || 0);
+      if (!pollDue && !deadlineReached) return;
+      const prevCheckAt = typeof task.lastCheckAt === 'number' ? task.lastCheckAt : null;
+      if (prevCheckAt !== null && nowMs - prevCheckAt > WORKER_PAUSE_MS) {
+        task.checksDeadlineAt = Math.max(
+          Number(task.checksDeadlineAt) || 0,
+          nowMs + CHECK_PAUSE_OBSERVATION_MS
+        );
+        task.checksPauseResetAt = nowMs;
       }
-      if (nowMs < (task.nextCheckAt || 0)) return;
-      // Не опрашиваем чаще интервала: сохраняем расписание ДО запроса.
+      // Не опрашиваем чаще интервала, но перед таймаутом запрашиваем всегда.
       task.lastCheckAt = nowMs;
       task.nextCheckAt = nowMs + cfg.checkIntervalMs;
       saveState(cfg, state);
       let evaluation;
+      let transientError = null;
       try {
         const r = await fetchCheckRuns(cfg, task.candidateSha);
         if (!r.ok) {
-          evaluation = { status: 'pending', reason: r.error };
-          task.lastCheckError = r.error;
+          transientError = r.error || `GitHub API HTTP ${r.status}`;
         } else {
           evaluation = evaluateCheckRuns(r.json, task.candidateSha);
           task.lastCheckError = evaluation.status === 'pending' ? evaluation.reason : null;
+          task.checkRetries = 0;
         }
       } catch (err) {
-        evaluation = { status: 'pending', reason: formatError(err) };
-        task.lastCheckError = evaluation.reason;
+        transientError = formatError(err);
+      }
+      if (transientError) {
+        task.lastCheckError = transientError;
+        task.lastCheckResult = 'pending';
+        const n = (task.checkRetries || 0) + 1;
+        task.checkRetries = n;
+        task.nextCheckAt = nowMs;
+        saveState(cfg, state);
+        if (n > MAX_TRANSIENT_RETRIES) {
+          rejectTask(cfg, state, taskId, {
+            key: `rejected:${task.approvalId}:github`,
+            reason: `не удалось получить check-runs после ${n} попыток: ${transientError}`,
+            log,
+            nowIso
+          });
+          saveState(cfg, state);
+        } else {
+          log(`merge: временная ошибка check-runs для ${taskId} (${n}/${MAX_TRANSIENT_RETRIES}): ${transientError}`);
+        }
+        return;
       }
       task.lastCheckResult = evaluation.status;
       saveState(cfg, state);
@@ -1671,6 +1907,16 @@ async function advanceTaskLoop(cfg, state, taskId, critiques, { nowFn, log }) {
         rejectTask(cfg, state, taskId, {
           key: `rejected:${task.approvalId}:tests`,
           reason: `тесты не прошли: ${evaluation.reason}`,
+          log,
+          nowIso
+        });
+        saveState(cfg, state);
+        return;
+      }
+      if (nowMs >= Number(task.checksDeadlineAt || 0)) {
+        rejectTask(cfg, state, taskId, {
+          key: `rejected:${task.approvalId}:timeout`,
+          reason: `нет результата check "test" от github-actions за ${cfg.checkTimeoutMs} мс`,
           log,
           nowIso
         });
@@ -1720,6 +1966,7 @@ async function runMergeCycle(cfg, runtime = {}) {
   }
 
   validateConfig(cfg);
+  const enabledAtMs = readEnabledAt(cfg);
 
   let critiques;
   try {
@@ -1741,13 +1988,19 @@ async function runMergeCycle(cfg, runtime = {}) {
 
   // 2. Новые одобрения.
   if (isEnabled(cfg)) {
-    const approvals = critiques.filter(m =>
-      isApproveMsg(cfg, m) &&
-      typeof m.id === 'string' && m.id &&
-      !state.handledApprovals[m.id]
-    );
+    const approvals = critiques.filter(m => {
+      if (!isApproveMsg(cfg, m)) return false;
+      if (typeof m.id !== 'string' || !m.id) return false;
+      if (state.handledApprovals[m.id]) return false;
+      if (enabledAtMs !== null) {
+        const created = Date.parse(m.created_at || '');
+        if (Number.isFinite(created) && created < enabledAtMs) return false;
+      }
+      return true;
+    });
     for (const approval of approvals) {
       if (!isEnabled(cfg)) break;
+      if (hasActiveDeployment(state)) break;
       const nowMs = nowFn();
       const nowIso = new Date(nowMs).toISOString();
       let res;
@@ -1789,19 +2042,145 @@ async function runMergeCycle(cfg, runtime = {}) {
 
 const USAGE = [
   'Использование:',
-  '  node scripts/hub-merge.js --on',
-  '  node scripts/hub-merge.js --off',
-  '  node scripts/hub-merge.js --status',
-  '  node scripts/hub-merge.js --confirm <taskid> <full-40-sha>',
+  '  node scripts/hub-merge.js [--env <файл>] --on',
+  '  node scripts/hub-merge.js [--env <файл>] --off',
+  '  node scripts/hub-merge.js [--env <файл>] --status',
+  '  node scripts/hub-merge.js [--env <файл>] --confirm <taskid> <full-40-sha>',
   '',
-  'Автослияние по умолчанию выключено. Состояние и подтверждения хранятся',
-  'в CODE_STATE_DIR (по умолчанию ~/.local/state/hub-worker).'
+  'Автослияние по умолчанию выключено. Каталог CODE_STATE_DIR берётся из --env <файл>,',
+  'переменной CODE_STATE_DIR или EnvironmentFile службы hub-worker.service.',
+  'Если каталог определить не удалось, CLI завершается с ошибкой.'
 ].join('\n');
+
+function parseEnvFileContent(raw) {
+  const out = {};
+  for (const lineRaw of String(raw).split(/\r?\n/)) {
+    let line = lineRaw.trim();
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('export ')) line = line.slice('export '.length).trim();
+    const idx = line.indexOf('=');
+    if (idx <= 0) continue;
+    const key = line.slice(0, idx).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    let val = line.slice(idx + 1).trim();
+    if (val.length >= 2 && (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    )) {
+      val = val.slice(1, -1);
+    } else {
+      val = val.replace(/\s+#.*$/, '').trim();
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
+function stateDirFromEnvFile(file) {
+  const raw = fs.readFileSync(file, 'utf8');
+  const map = parseEnvFileContent(raw);
+  const value = map.CODE_STATE_DIR;
+  if (value === undefined || value === null || String(value).trim() === '') return null;
+  return path.resolve(String(value).trim());
+}
+
+function findServiceEnvironmentFiles() {
+  let unitText = '';
+  for (const unit of ['hub-worker.service', 'hub-worker']) {
+    const r = spawnSync('systemctl', ['cat', unit], {
+      encoding: 'utf8',
+      timeout: 5000,
+      windowsHide: true
+    });
+    if (r && !r.error && r.status === 0 && String(r.stdout || '').trim()) {
+      unitText = r.stdout;
+      break;
+    }
+  }
+  if (!unitText.trim()) {
+    for (const unitPath of [
+      '/etc/systemd/system/hub-worker.service',
+      '/lib/systemd/system/hub-worker.service',
+      '/usr/lib/systemd/system/hub-worker.service'
+    ]) {
+      try {
+        unitText = fs.readFileSync(unitPath, 'utf8');
+        break;
+      } catch { /* continue */ }
+    }
+  }
+  const files = [];
+  for (const line of String(unitText).split(/\r?\n/)) {
+    const m = line.match(/^\s*EnvironmentFile\s*=\s*(.*?)\s*$/);
+    if (!m) continue;
+    let val = m[1].trim();
+    if (!val) continue;
+    let ignoreMissing = false;
+    if (val.startsWith('-')) {
+      ignoreMissing = true;
+      val = val.slice(1).trim();
+    }
+    if (val.length >= 2 && (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    )) {
+      val = val.slice(1, -1);
+    }
+    if (val) files.push({ file: val, ignoreMissing });
+  }
+  return files;
+}
+
+function resolveCliStateDir({ envFile = null } = {}, baseEnv = process.env) {
+  if (envFile) {
+    const dir = stateDirFromEnvFile(envFile);
+    if (dir) return dir;
+  }
+  if (baseEnv && baseEnv.CODE_STATE_DIR && String(baseEnv.CODE_STATE_DIR).trim() !== '') {
+    return path.resolve(String(baseEnv.CODE_STATE_DIR).trim());
+  }
+  for (const { file, ignoreMissing } of findServiceEnvironmentFiles()) {
+    try {
+      const dir = stateDirFromEnvFile(file);
+      if (dir) return dir;
+    } catch (err) {
+      if (!ignoreMissing) {
+        // Пробуем следующий EnvironmentFile; содержимое env не выводим.
+      }
+    }
+  }
+  throw new Error(
+    'не удалось определить CODE_STATE_DIR: задайте --env <файл>, переменную CODE_STATE_DIR ' +
+    'или EnvironmentFile установленной hub-worker.service'
+  );
+}
+
+function parseCliArgs(argv) {
+  let envFile = null;
+  const args = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--env') {
+      if (i + 1 >= argv.length) throw new Error('--env требует путь к файлу');
+      envFile = argv[++i];
+    } else if (a.startsWith('--env=')) {
+      envFile = a.slice('--env='.length);
+      if (!envFile) throw new Error('--env требует путь к файлу');
+    } else {
+      args.push(a);
+    }
+  }
+  return { envFile, args };
+}
 
 function formatStatus(cfg) {
   const enabled = isEnabled(cfg);
   const state = loadState(cfg);
-  const lines = [`auto-merge: ${enabled ? 'on' : 'off'}`, `state: ${cfg.stateFile}`];
+  const lines = [
+    `auto-merge: ${enabled ? 'on' : 'off'}`,
+    `state dir: ${cfg.stateDir}`,
+    `state: ${cfg.stateFile}`
+  ];
   const tasks = Object.values(state.tasks || {});
   if (!tasks.length) lines.push('tasks: none');
   for (const t of tasks) {
@@ -1813,20 +2192,37 @@ function formatStatus(cfg) {
 }
 
 async function main(argv = process.argv.slice(2)) {
-  if (!argv.length || argv.includes('--help') || argv.includes('-h')) {
-    console.log(USAGE);
-    return argv.length ? 0 : 2;
+  let parsed;
+  try {
+    parsed = parseCliArgs(argv);
+  } catch (err) {
+    console.error(err.message);
+    return 2;
   }
-  const cfg = loadConfig(process.env);
-  const first = argv[0];
+  const args = parsed.args;
+  if (!args.length || args.includes('--help') || args.includes('-h')) {
+    console.log(USAGE);
+    return args.length ? 0 : 2;
+  }
+  let stateDir;
+  try {
+    stateDir = resolveCliStateDir({ envFile: parsed.envFile }, process.env);
+  } catch (err) {
+    console.error(err.message);
+    return 2;
+  }
+  const cfg = loadConfig({ ...process.env, CODE_STATE_DIR: stateDir });
+  const first = args[0];
   if (first === '--on') {
     setEnabled(cfg, true);
     console.log(`auto-merge: on (${cfg.enabledFile})`);
+    console.log(`state dir: ${cfg.stateDir}`);
     return 0;
   }
   if (first === '--off') {
     setEnabled(cfg, false);
     console.log('auto-merge: off');
+    console.log(`state dir: ${cfg.stateDir}`);
     return 0;
   }
   if (first === '--status') {
@@ -1834,13 +2230,14 @@ async function main(argv = process.argv.slice(2)) {
     return 0;
   }
   if (first === '--confirm') {
-    if (argv.length !== 3) {
+    if (args.length !== 3) {
       console.error('использование: node scripts/hub-merge.js --confirm <taskid> <sha>');
       return 2;
     }
     try {
-      const r = confirmMerge(cfg, argv[1], argv[2]);
+      const r = confirmMerge(cfg, args[1], args[2]);
       console.log(`confirmed: task=${r.taskId} sha=${r.sha} (${cfg.confirmFile})`);
+      console.log(`state dir: ${cfg.stateDir}`);
       return 0;
     } catch (err) {
       console.error(`confirm error: ${err.message}`);
