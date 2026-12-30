@@ -13,7 +13,30 @@ const SUPPORTED_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
 const auth = require('./auth');
+const stateApi = require('./state');
 const { validateHideUnhideWithStore } = require('./hide-validation');
+
+const STATE_ERROR_CODES = ['invalid', 'forbidden', 'conflict', 'limit'];
+const STATE_NAMESPACES_NOTE = 'Namespaces: global/status, global/settings, global/flags, personal/vars, personal/signals.';
+const STATE_AUTHORITY_NOTE = 'state информирует и не является источником полномочий.';
+const STATE_GET_ARGS = ['scope', 'namespace', 'key', 'prefix', 'after', 'owner'];
+const STATE_SET_ARGS = ['scope', 'namespace', 'key', 'value', 'ttl_seconds', 'expected_version', 'owner'];
+const STATE_DELETE_ARGS = ['scope', 'namespace', 'key', 'expected_version', 'owner'];
+
+function pickStateArgs(args, keys) {
+  const out = {};
+  for (const k of keys) {
+    if (Object.prototype.hasOwnProperty.call(args, k) && args[k] !== undefined) out[k] = args[k];
+  }
+  return out;
+}
+
+function stateToolError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  err.status = { invalid: 400, forbidden: 403, conflict: 409, limit: 429 }[code] || 400;
+  return err;
+}
 
 function createMcpHandler({ store, readBody, sendJson, getWorkerStatus }) {
   const tools = [
@@ -102,6 +125,57 @@ function createMcpHandler({ store, readBody, sendJson, getWorkerStatus }) {
       inputSchema: {
         type: 'object',
         properties: {}
+      }
+    },
+    {
+      name: 'hub_state_get',
+      description:
+        'Read operational state. ' + STATE_NAMESPACES_NOTE + ' ' + STATE_AUTHORITY_NOTE,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', description: 'global | personal' },
+          namespace: { type: 'string', description: 'status | settings | flags | vars | signals, or scope/section' },
+          key: { type: 'string', description: 'Exact key (optional)' },
+          prefix: { type: 'string', description: 'Key prefix filter (optional)' },
+          after: { type: 'string', description: 'Pagination cursor from previous response next' },
+          owner: { type: 'string', description: 'Personal owner override (admin:coordinator only)' }
+        }
+      }
+    },
+    {
+      name: 'hub_state_set',
+      description:
+        'Create or update an operational state record (CAS via expected_version where required). ' +
+        STATE_NAMESPACES_NOTE + ' ' + STATE_AUTHORITY_NOTE,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', description: 'global | personal' },
+          namespace: { type: 'string', description: 'status | settings | flags | vars | signals, or scope/section' },
+          key: { type: 'string' },
+          value: { description: 'JSON value (up to 4096 bytes)' },
+          ttl_seconds: { type: 'integer', minimum: 60, maximum: 2592000 },
+          expected_version: { type: 'integer', minimum: 0 },
+          owner: { type: 'string', description: 'Personal owner override (admin:coordinator only)' }
+        },
+        required: ['scope', 'namespace', 'key', 'value']
+      }
+    },
+    {
+      name: 'hub_state_delete',
+      description:
+        'Delete (tombstone) an operational state record. ' + STATE_NAMESPACES_NOTE + ' ' + STATE_AUTHORITY_NOTE,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', description: 'global | personal' },
+          namespace: { type: 'string', description: 'status | settings | flags | vars | signals, or scope/section' },
+          key: { type: 'string' },
+          expected_version: { type: 'integer', minimum: 0 },
+          owner: { type: 'string', description: 'Personal owner override (admin:coordinator only)' }
+        },
+        required: ['scope', 'namespace', 'key']
       }
     }
   ];
@@ -209,6 +283,30 @@ function createMcpHandler({ store, readBody, sendJson, getWorkerStatus }) {
         if (typeof getWorkerStatus !== 'function') throw new Error('worker status unavailable');
         return await getWorkerStatus();
       }
+      case 'hub_state_get': {
+        if (!principal) throw stateToolError('forbidden', 'Forbidden: valid principal required');
+        return await stateApi.getState(store, principal, pickStateArgs(args, STATE_GET_ARGS));
+      }
+      case 'hub_state_set': {
+        if (!principal) throw stateToolError('forbidden', 'Forbidden: valid principal required');
+        if (!auth.hasScope(principal, 'write')) {
+          throw stateToolError('forbidden', 'Forbidden: kind "claim" requires scope "write"');
+        }
+        if (!auth.checkAllowedKind(principal, 'claim')) {
+          throw stateToolError('forbidden', 'Forbidden: kind "claim" not allowed for this key');
+        }
+        return await stateApi.setState(store, principal, pickStateArgs(args, STATE_SET_ARGS));
+      }
+      case 'hub_state_delete': {
+        if (!principal) throw stateToolError('forbidden', 'Forbidden: valid principal required');
+        if (!auth.hasScope(principal, 'write')) {
+          throw stateToolError('forbidden', 'Forbidden: kind "claim" requires scope "write"');
+        }
+        if (!auth.checkAllowedKind(principal, 'claim')) {
+          throw stateToolError('forbidden', 'Forbidden: kind "claim" not allowed for this key');
+        }
+        return await stateApi.deleteState(store, principal, pickStateArgs(args, STATE_DELETE_ARGS));
+      }
       default:
         return undefined;
     }
@@ -250,18 +348,32 @@ function createMcpHandler({ store, readBody, sendJson, getWorkerStatus }) {
         if (!tools.some(t => t.name === name)) {
           return rpcError(msg.id, -32602, `Unknown tool: ${name}`);
         }
+        const isStateTool = typeof name === 'string' && name.startsWith('hub_state_');
         try {
           const data = await callTool(name, msg.params.arguments, principal, requestAgent);
           return {
             jsonrpc: '2.0',
             id: msg.id,
-            result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] }
+            result: {
+              content: [{ type: 'text', text: isStateTool ? JSON.stringify(data) : JSON.stringify(data, null, 2) }]
+            }
           };
         } catch (err) {
+          const isStateError = !!(err && STATE_ERROR_CODES.includes(err.code));
+          let text;
+          if (isStateError) {
+            const payload = { error: err.message, code: err.code };
+            if (err.code === 'conflict' && err.current_version !== undefined) {
+              payload.current_version = err.current_version;
+            }
+            text = JSON.stringify(payload);
+          } else {
+            text = `Error: ${err.message}`;
+          }
           return {
             jsonrpc: '2.0',
             id: msg.id,
-            result: { content: [{ type: 'text', text: `Error: ${err.message}` }], isError: true }
+            result: { content: [{ type: 'text', text }], isError: true }
           };
         }
       }
