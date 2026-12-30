@@ -21,6 +21,11 @@ CLI работает с тем же `CODE_STATE_DIR`, что и служба: к
 выводятся. В самом воркере значение по умолчанию для `CODE_STATE_DIR` остаётся
 `~/.local/state/hub-worker`.
 
+Если пользователь не может прочитать файл службы `hub-worker.service`
+(`systemctl cat` возвращает `Permission denied`), CLI не сможет определить
+`CODE_STATE_DIR` самостоятельно. В этом случае все команды (`--on`, `--off`,
+`--status`, `--confirm`) запускайте с явным `--env /data/home/worker-oc/worker.env`.
+
 Состояние и очередь исходов хранятся в `CODE_STATE_DIR`: `merge-state.json`,
 `merge-enabled`, `merge-confirm.json`. Файлы создаются с правами, недоступными
 пользователю `agent`. Перезапуск воркера не приводит к повторному
