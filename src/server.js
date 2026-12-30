@@ -12,6 +12,7 @@ const { createInviteToken, verifyInviteToken, PASSPORT_SLUG_RE } = require('./in
 const { computeThreadStatus } = require('./thread-status.js');
 const { validateHideUnhideWithStore } = require('./hide-validation');
 const auth = require('./auth');
+const stateApi = require('./state');
 const workerStatus = require('./worker-status');
 const workerRegistry = workerStatus.createWorkerRegistry();
 const SERVER_STARTED_AT = Date.now();
@@ -84,9 +85,9 @@ const MIME_TYPES = {
   '.ico': 'image/x-icon'
 };
 
-function sendJson(res, code, data) {
+function sendJson(res, code, data, compact) {
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify(data, null, 2));
+  res.end(compact ? JSON.stringify(data) : JSON.stringify(data, null, 2));
 }
 
 function sendFile(res, filePath, contentType) {
@@ -132,6 +133,42 @@ function serveStatic(req, res) {
 }
 
 const MAX_BODY = 1024 * 1024;
+// Тело POST /state и /state/delete: значение ограничено 4096 байт в state.js,
+// запас на ключи/метаданные небольшой.
+const STATE_BODY_LIMIT = 16 * 1024;
+const STATE_ERROR_CODES = ['invalid', 'forbidden', 'conflict', 'limit'];
+
+function pickFields(obj, keys) {
+  const out = {};
+  for (const k of keys) {
+    if (Object.prototype.hasOwnProperty.call(obj, k)) out[k] = obj[k];
+  }
+  return out;
+}
+
+// Запись/удаление state: как у /workers/heartbeat — scope write и allowed_kinds для claim.
+function stateWriteForbidden(principal) {
+  if (!principal) return 'Forbidden: valid principal required';
+  const scopeCheck = checkScope(principal, 'claim');
+  if (!scopeCheck.ok) return scopeCheck.error;
+  if (!auth.checkAllowedKind(principal, 'claim')) {
+    return 'Forbidden: kind "claim" not allowed for this key';
+  }
+  return null;
+}
+
+// Ошибки state.js отдаём с кодом и статусом; остальные (в т.ч. ошибки БД) не раскрываем.
+function sendStateError(res, err) {
+  if (err && STATE_ERROR_CODES.includes(err.code) && typeof err.status === 'number') {
+    const body = { error: err.message, code: err.code };
+    if (err.code === 'conflict' && err.current_version !== undefined) {
+      body.current_version = err.current_version;
+    }
+    return sendJson(res, err.status, body, true);
+  }
+  console.error('State endpoint failed:', err && err.message);
+  return sendJson(res, 500, { error: 'Internal error' }, true);
+}
 
 function readBody(req, maxBytes = MAX_BODY) {
   return new Promise((resolve, reject) => {
@@ -440,7 +477,7 @@ const server = http.createServer(async (req, res) => {
   const { pathname, searchParams } = url;
   
   // Serve static files for GET requests to non-API paths (/join has its own handler below)
-  if (req.method === 'GET' && pathname !== '/join' && !pathname.startsWith('/health') && !pathname.startsWith('/whoami') && !pathname.startsWith('/api') && !pathname.startsWith('/digests') && !pathname.startsWith('/mcp') && !pathname.startsWith('/messages') && !pathname.startsWith('/inbox/') && !pathname.startsWith('/thread/') && !pathname.startsWith('/workers')) {
+  if (req.method === 'GET' && pathname !== '/join' && !pathname.startsWith('/health') && !pathname.startsWith('/whoami') && !pathname.startsWith('/api') && !pathname.startsWith('/digests') && !pathname.startsWith('/mcp') && !pathname.startsWith('/messages') && !pathname.startsWith('/inbox/') && !pathname.startsWith('/thread/') && !pathname.startsWith('/workers') && !pathname.startsWith('/state')) {
     return serveStatic(req, res);
   }
 
@@ -722,6 +759,68 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && pathname === '/workers/status') {
       return sendJson(res, 200, await getWorkerStatus());
+    }
+
+    // S2: оперативная память (state) — чтение любым авторизованным ключом.
+    if (req.method === 'GET' && pathname === '/state') {
+      const args = {};
+      for (const k of ['scope', 'namespace', 'key', 'prefix', 'after', 'owner']) {
+        if (searchParams.has(k)) args[k] = searchParams.get(k);
+      }
+      try {
+        const result = await stateApi.getState(store, principal, args);
+        return sendJson(res, 200, result, true);
+      } catch (err) {
+        return sendStateError(res, err);
+      }
+    }
+
+    if (req.method === 'POST' && pathname === '/state') {
+      const forbidden = stateWriteForbidden(principal);
+      if (forbidden) return sendJson(res, 403, { error: forbidden, code: 'forbidden' }, true);
+      if (!String(req.headers['content-type'] || '').startsWith('application/json')) {
+        return sendJson(res, 415, { error: 'Content-Type must be application/json', code: 'invalid' }, true);
+      }
+      let body;
+      try {
+        body = await readBody(req, STATE_BODY_LIMIT);
+      } catch (err) {
+        return sendJson(res, err.status || 400, { error: err.message, code: 'invalid' }, true);
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return sendJson(res, 400, { error: 'Body must be a JSON object', code: 'invalid' }, true);
+      }
+      const args = pickFields(body, ['scope', 'namespace', 'key', 'value', 'ttl_seconds', 'expected_version', 'owner']);
+      try {
+        const item = await stateApi.setState(store, principal, args);
+        return sendJson(res, 200, item, true);
+      } catch (err) {
+        return sendStateError(res, err);
+      }
+    }
+
+    if (req.method === 'POST' && pathname === '/state/delete') {
+      const forbidden = stateWriteForbidden(principal);
+      if (forbidden) return sendJson(res, 403, { error: forbidden, code: 'forbidden' }, true);
+      if (!String(req.headers['content-type'] || '').startsWith('application/json')) {
+        return sendJson(res, 415, { error: 'Content-Type must be application/json', code: 'invalid' }, true);
+      }
+      let body;
+      try {
+        body = await readBody(req, STATE_BODY_LIMIT);
+      } catch (err) {
+        return sendJson(res, err.status || 400, { error: err.message, code: 'invalid' }, true);
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return sendJson(res, 400, { error: 'Body must be a JSON object', code: 'invalid' }, true);
+      }
+      const args = pickFields(body, ['scope', 'namespace', 'key', 'expected_version', 'owner']);
+      try {
+        const result = await stateApi.deleteState(store, principal, args);
+        return sendJson(res, 200, result, true);
+      } catch (err) {
+        return sendStateError(res, err);
+      }
     }
 
     // 7. Универсальный MCP-сервер (защищён AUTH_KEYS)
