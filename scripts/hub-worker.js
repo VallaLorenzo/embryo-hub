@@ -1683,8 +1683,13 @@ function makeOpencodeClient(cfg, opts = {}) {
     // задачу — отклоняем их (OpenCode 1.19.6: GET /permission, POST
     // /permission/:id/reply {reply:'reject'}; GET /question, POST
     // /question/:id/reject). Только для запросов своей сессии.
-    async rejectPendingInteractions(sessionId, log) {
+    async rejectPendingInteractions(sessionId, log, rejectedTypes) {
       let rejected = 0;
+      const noteRejected = (type) => {
+        if (!Array.isArray(rejectedTypes)) return;
+        const safe = normalizeInteractionType(type, 'unknown');
+        if (!rejectedTypes.includes(safe)) rejectedTypes.push(safe);
+      };
       const shortTimeout = Math.min(cfg.opencodeHttpTimeoutMs, 5000);
       try {
         const res = await request('GET', '/permission', { timeoutMs: shortTimeout });
@@ -1697,6 +1702,7 @@ function makeOpencodeClient(cfg, opts = {}) {
             });
             if (rr.ok) {
               rejected++;
+              noteRejected(p.permission);
               if (log) log(`code task: permission request ${p.id} (${p.permission || '?'}) rejected`);
             }
           }
@@ -1712,6 +1718,7 @@ function makeOpencodeClient(cfg, opts = {}) {
             });
             if (rr.ok) {
               rejected++;
+              noteRejected(typeof q.type === 'string' ? q.type : 'question');
               if (log) log(`code task: question request ${q.id} rejected`);
             }
           }
@@ -1813,6 +1820,124 @@ function findLastAssistant(messages) {
     if (m && m.info && m.info.role === 'assistant') return m;
   }
   return null;
+}
+
+function normalizeInteractionType(value, fallback) {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  const m = raw.match(/^[A-Za-z0-9_.-]+/);
+  return m ? m[0].slice(0, 64) : fallback;
+}
+
+function isTokenObject(value) {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isFiniteNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function hasTokenData(tokens) {
+  if (!isTokenObject(tokens)) return false;
+  if (isFiniteNumber(tokens.total) || isFiniteNumber(tokens.input) ||
+      isFiniteNumber(tokens.output) || isFiniteNumber(tokens.reasoning)) return true;
+  const cache = tokens.cache;
+  return isTokenObject(cache) && (isFiniteNumber(cache.read) || isFiniteNumber(cache.write));
+}
+
+function addTokenUsage(acc, tokens) {
+  if (!acc) {
+    acc = {
+      hasTotal: false,
+      total: 0,
+      input: 0,
+      output: 0,
+      reasoning: 0,
+      cacheRead: 0,
+      cacheWrite: 0
+    };
+  }
+  if (isFiniteNumber(tokens.total)) {
+    acc.hasTotal = true;
+    acc.total += tokens.total;
+  }
+  if (isFiniteNumber(tokens.input)) acc.input += tokens.input;
+  if (isFiniteNumber(tokens.output)) acc.output += tokens.output;
+  if (isFiniteNumber(tokens.reasoning)) acc.reasoning += tokens.reasoning;
+  if (isTokenObject(tokens.cache)) {
+    if (isFiniteNumber(tokens.cache.read)) acc.cacheRead += tokens.cache.read;
+    if (isFiniteNumber(tokens.cache.write)) acc.cacheWrite += tokens.cache.write;
+  }
+  return acc;
+}
+
+// Сумма токенов и стоимости по всем assistant-сообщениям сессии.
+// В сообщении шаги step-finish с tokens учитываются вместо info (без двойного
+// счёта); если таких шагов нет — берётся info.tokens/info.cost. Нет данных —
+// null, а не нули. steps — число учтённых шагов модели.
+function summarizeSessionUsage(messages) {
+  if (!Array.isArray(messages)) return { tokens: null, cost: null };
+  let acc = null;
+  let steps = 0;
+  let cost = null;
+  const addCost = (value) => {
+    if (!isFiniteNumber(value)) return;
+    cost = cost === null ? value : cost + value;
+  };
+  for (const m of messages) {
+    if (!m || !m.info || m.info.role !== 'assistant') continue;
+    const info = m.info;
+    const parts = Array.isArray(m.parts) ? m.parts : [];
+    const stepParts = parts.filter(p => p && p.type === 'step-finish' && hasTokenData(p.tokens));
+    if (stepParts.length) {
+      let stepCostSeen = false;
+      for (const p of stepParts) {
+        acc = addTokenUsage(acc, p.tokens);
+        steps++;
+        if (isFiniteNumber(p.cost)) {
+          addCost(p.cost);
+          stepCostSeen = true;
+        }
+      }
+      if (!stepCostSeen) addCost(info.cost);
+    } else if (hasTokenData(info.tokens)) {
+      acc = addTokenUsage(acc, info.tokens);
+      steps++;
+      addCost(info.cost);
+    } else {
+      addCost(info.cost);
+    }
+  }
+  if (!acc) return { tokens: null, cost };
+  const tokens = {
+    ...(acc.hasTotal ? { total: acc.total } : {}),
+    input: acc.input,
+    output: acc.output,
+    reasoning: acc.reasoning,
+    cache: { read: acc.cacheRead, write: acc.cacheWrite },
+    steps
+  };
+  return { tokens, cost };
+}
+
+async function readSessionUsage(client, sessionId) {
+  let messages = null;
+  try {
+    messages = await client.getMessages(sessionId);
+  } catch {
+    messages = null;
+  }
+  return { messages, ...summarizeSessionUsage(messages) };
+}
+
+function emptyResponseReason(rejectedTypes) {
+  if (Array.isArray(rejectedTypes) && rejectedTypes.length) {
+    return `Остановлено: отклонён запрос разрешения ${normalizeInteractionType(rejectedTypes[0], 'unknown')}`;
+  }
+  return 'Пустой ответ модели';
+}
+
+function isMissingText(text) {
+  return !text || !String(text).trim() || text === 'Пустой ответ модели';
 }
 
 function buildResultMeta(outcome, fields) {
@@ -1984,20 +2109,23 @@ async function executeAcceptedTask(cfg, task, oc, acceptedThisRun, log, heartbea
   let attempts = null;
   let tokens = null;
   let cost = null;
+  let usage = null;
+  const loadUsage = async () => {
+    if (!usage) usage = await readSessionUsage(oc.client, session.id);
+    return usage;
+  };
 
   const fillFromAssistant = (partial) => {
     if (!partial || !partial.info) return false;
     model = pickModelFromInfo(partial.info, oc, cfg);
-    tokens = partial.info.tokens && typeof partial.info.tokens === 'object' && !Array.isArray(partial.info.tokens) ? partial.info.tokens : null;
-    cost = typeof partial.info.cost === 'number' ? partial.info.cost : null;
     attempts = extractAttempts(partial.parts);
     return true;
   };
 
   if (waitResult.kind === 'timeout') {
     try { await oc.client.abort(session.id); } catch { /* best effort */ }
-    let partial = null;
-    try { partial = findLastAssistant(await oc.client.getMessages(session.id)); } catch { /* best effort */ }
+    const u = await loadUsage();
+    const partial = findLastAssistant(u.messages);
     if (!fillFromAssistant(partial)) {
       model = pickModelFromInfo(null, oc, cfg);
       attempts = 1;
@@ -2009,8 +2137,8 @@ async function executeAcceptedTask(cfg, task, oc, acceptedThisRun, log, heartbea
     text = truncateText(text, cfg.maxTextChars);
   } else if (waitResult.kind === 'limit-status') {
     try { await oc.client.abort(session.id); } catch { /* best effort */ }
-    let partial = null;
-    try { partial = findLastAssistant(await oc.client.getMessages(session.id)); } catch { /* best effort */ }
+    const u = await loadUsage();
+    const partial = findLastAssistant(u.messages);
     if (!fillFromAssistant(partial)) {
       model = pickModelFromInfo(null, oc, cfg);
       const stAttempt = waitResult.status && Number(waitResult.status.attempt);
@@ -2029,7 +2157,7 @@ async function executeAcceptedTask(cfg, task, oc, acceptedThisRun, log, heartbea
     outcome = 'error';
     model = pickModelFromInfo(null, oc, cfg);
     attempts = 1;
-    text = 'Пустой ответ модели';
+    text = emptyResponseReason(null);
   } else if (waitResult.kind === 'result') {
     const resp = waitResult.resp;
     const info = resp.json && resp.json.info && typeof resp.json.info === 'object' ? resp.json.info : {};
@@ -2040,8 +2168,6 @@ async function executeAcceptedTask(cfg, task, oc, acceptedThisRun, log, heartbea
     model = pickModelFromInfo(info, oc, cfg);
     if (info.modelID !== undefined) model = typeof info.modelID === 'string' ? info.modelID : model;
     attempts = extractAttempts(parts);
-    tokens = info.tokens && typeof info.tokens === 'object' && !Array.isArray(info.tokens) ? info.tokens : null;
-    cost = typeof info.cost === 'number' ? info.cost : null;
     // Если ответ не распарсился как сообщение и текста нет — модельного вызова могло не быть.
     if ((resp.status < 200 || resp.status >= 300) && attempts === 1 && parts.length === 0) attempts = 1;
   } else {
@@ -2051,7 +2177,10 @@ async function executeAcceptedTask(cfg, task, oc, acceptedThisRun, log, heartbea
     text = 'Ошибка OpenCode: неизвестное состояние ожидания';
   }
 
-  if (!text || !String(text).trim()) text = 'Пустой ответ модели';
+  const u = await loadUsage();
+  tokens = u.tokens;
+  cost = u.cost;
+  if (isMissingText(text)) text = emptyResponseReason(null);
 
   const result = {
     id: replyId('res-', task.id),
@@ -2209,6 +2338,7 @@ async function executeAcceptedCodeTask(cfg, task, oc, acceptedThisRun, log, hear
     }
 
     const deadlineMs = acceptedAtMs + cfg.codeTaskTimeoutMs;
+    const rejectedInteractions = [];
     let waitResult;
     if (Date.now() >= deadlineMs) {
       waitResult = { kind: 'timeout', messages: [] };
@@ -2218,7 +2348,7 @@ async function executeAcceptedCodeTask(cfg, task, oc, acceptedThisRun, log, hear
           cfg, client, session.id,
           buildCodePromptBody(cfg, task, workDir, baseHttp),
           deadlineMs,
-          { onPoll: async () => { await client.rejectPendingInteractions(session.id, log); } }
+          { onPoll: async () => { await client.rejectPendingInteractions(session.id, log, rejectedInteractions); } }
         );
       } catch (err) {
         waitResult = { kind: 'send-error', err };
@@ -2231,20 +2361,23 @@ async function executeAcceptedCodeTask(cfg, task, oc, acceptedThisRun, log, hear
     let attempts = null;
     let tokens = null;
     let cost = null;
+    let usage = null;
     const ocForModel = { model: cfg.codeModel };
+    const loadUsage = async () => {
+      if (!usage) usage = await readSessionUsage(client, session.id);
+      return usage;
+    };
     const fillFromAssistant = (partial) => {
       if (!partial || !partial.info) return false;
       model = pickModelFromInfo(partial.info, ocForModel, cfg);
-      tokens = partial.info.tokens && typeof partial.info.tokens === 'object' && !Array.isArray(partial.info.tokens) ? partial.info.tokens : null;
-      cost = typeof partial.info.cost === 'number' ? partial.info.cost : null;
       attempts = extractAttempts(partial.parts);
       return true;
     };
 
     if (waitResult.kind === 'timeout') {
       try { await client.abort(session.id); } catch { /* best effort */ }
-      let partial = null;
-      try { partial = findLastAssistant(await client.getMessages(session.id)); } catch { /* best effort */ }
+      const u = await loadUsage();
+      const partial = findLastAssistant(u.messages);
       if (!fillFromAssistant(partial)) {
         model = pickModelFromInfo(null, ocForModel, cfg);
         attempts = 1;
@@ -2253,12 +2386,10 @@ async function executeAcceptedCodeTask(cfg, task, oc, acceptedThisRun, log, hear
       text = `Таймаут задачи (${cfg.codeTaskTimeoutMs} мс): сессия OpenCode прервана (abort). Частичный diff не публикуется.`;
       const partialText = partial && partial.parts ? extractText(partial.parts) : '';
       if (partialText) text += `\nЧастичный ответ:\n${partialText}`;
-      return finish(outcome, text, { model, attempts, tokens, cost });
-    }
-    if (waitResult.kind === 'limit-status') {
+    } else if (waitResult.kind === 'limit-status') {
       try { await client.abort(session.id); } catch { /* best effort */ }
-      let partial = null;
-      try { partial = findLastAssistant(await client.getMessages(session.id)); } catch { /* best effort */ }
+      const u = await loadUsage();
+      const partial = findLastAssistant(u.messages);
       if (!fillFromAssistant(partial)) {
         model = pickModelFromInfo(null, ocForModel, cfg);
         const stAttempt = waitResult.status && Number(waitResult.status.attempt);
@@ -2266,23 +2397,19 @@ async function executeAcceptedCodeTask(cfg, task, oc, acceptedThisRun, log, hear
       }
       outcome = 'limit';
       text = `Лимит модели: ${describeLimitStatus(waitResult.status)}. Частичный diff не публикуется.`;
-      return finish(outcome, text, { model, attempts, tokens, cost });
-    }
-    if (waitResult.kind === 'send-error' || waitResult.kind === 'poll-error') {
+    } else if (waitResult.kind === 'send-error' || waitResult.kind === 'poll-error') {
       try { await client.abort(session.id); } catch { /* best effort */ }
       outcome = 'error';
       model = pickModelFromInfo(null, ocForModel, cfg);
       attempts = 1;
       const prefix = waitResult.kind === 'send-error' ? 'Ошибка OpenCode' : 'Ошибка опроса OpenCode';
-      return finish(outcome, `${prefix}: ${formatError(waitResult.err)}`, { model, attempts, tokens, cost });
-    }
-    if (waitResult.kind === 'no-assistant') {
+      text = `${prefix}: ${formatError(waitResult.err)}`;
+    } else if (waitResult.kind === 'no-assistant') {
       outcome = 'error';
       model = pickModelFromInfo(null, ocForModel, cfg);
       attempts = 1;
-      return finish(outcome, 'Пустой ответ модели', { model, attempts, tokens, cost });
-    }
-    if (waitResult.kind === 'result') {
+      text = emptyResponseReason(rejectedInteractions);
+    } else if (waitResult.kind === 'result') {
       const resp = waitResult.resp;
       const info = resp.json && resp.json.info && typeof resp.json.info === 'object' ? resp.json.info : {};
       const parts = resp.json && Array.isArray(resp.json.parts) ? resp.json.parts : [];
@@ -2292,16 +2419,25 @@ async function executeAcceptedCodeTask(cfg, task, oc, acceptedThisRun, log, hear
       model = pickModelFromInfo(info, ocForModel, cfg);
       if (info.modelID !== undefined) model = typeof info.modelID === 'string' ? info.modelID : model;
       attempts = extractAttempts(parts);
-      tokens = info.tokens && typeof info.tokens === 'object' && !Array.isArray(info.tokens) ? info.tokens : null;
-      cost = typeof info.cost === 'number' ? info.cost : null;
-      if (outcome !== 'ok') {
-        return finish(outcome, text, { model, attempts, tokens, cost });
-      }
     } else {
-      return finish('error', 'Ошибка OpenCode: неизвестное состояние ожидания', { model, attempts, tokens, cost });
+      outcome = 'error';
+      model = pickModelFromInfo(null, ocForModel, cfg);
+      attempts = 1;
+      text = 'Ошибка OpenCode: неизвестное состояние ожидания';
     }
 
-    if (!text || !String(text).trim()) text = 'Пустой ответ модели';
+    if (isMissingText(text)) {
+      text = emptyResponseReason(rejectedInteractions);
+      if (rejectedInteractions.length) outcome = 'error';
+    }
+
+    const u = await loadUsage();
+    tokens = u.tokens;
+    cost = u.cost;
+
+    if (outcome !== 'ok') {
+      return finish(outcome, text, { model, attempts, tokens, cost });
+    }
 
     // 4. Только outcome=ok: собираем diff через helper. Код из патча воркер
     // не выполняет; модель могла сделать коммиты — diff считается от base.
@@ -2671,6 +2807,8 @@ module.exports = {
   isLimitSignal,
   isLimitStatus,
   classifyOpencodeResponse,
+  summarizeSessionUsage,
+  readSessionUsage,
   loadPending,
   savePending,
   addPending,

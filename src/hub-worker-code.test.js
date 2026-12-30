@@ -270,11 +270,24 @@ function startFakeCodeOpencode(opts = {}) {
     session.status = { type: 'idle' };
   }
 
+  function finishEmpty(session) {
+    if (session.finished) return;
+    session.finished = true;
+    addAssistant(session, {
+      cost: 0.001,
+      tokens: { total: 5, input: 5, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+    }, []);
+    session.status = { type: 'idle' };
+  }
+
   function maybeFinish(session) {
-    if (session.mode !== 'interactions') return;
-    const p = state.permissions.find(x => x.sessionID === session.id);
-    const q = state.questions.find(x => x.sessionID === session.id);
-    if (p && p.reply === 'reject' && q && q.rejected) finishSuccess(session);
+    if (session.mode !== 'interactions' && session.mode !== 'interactions-empty') return;
+    const ps = state.permissions.filter(x => x.sessionID === session.id);
+    const qs = state.questions.filter(x => x.sessionID === session.id);
+    if (ps.some(p => p.reply === undefined)) return;
+    if (qs.some(q => !q.rejected)) return;
+    if (session.mode === 'interactions-empty') finishEmpty(session);
+    else finishSuccess(session);
   }
 
   function applyPrompt(session) {
@@ -311,21 +324,25 @@ function startFakeCodeOpencode(opts = {}) {
       state.timers.push(timer);
       return;
     }
-    if (mode === 'interactions') {
+    if (mode === 'interactions' || mode === 'interactions-empty') {
       session.status = { type: 'busy' };
-      state.permissions.push({
-        id: `per_${++state.permSeq}`,
-        sessionID: session.id,
-        permission: 'edit',
-        patterns: ['*'],
-        metadata: {},
-        always: []
-      });
-      state.questions.push({
-        id: `que_${++state.queSeq}`,
-        sessionID: session.id,
-        questions: [{ question: 'Продолжить?', header: 'q', options: [] }]
-      });
+      if (!opts.onlyQuestion) {
+        state.permissions.push({
+          id: `per_${++state.permSeq}`,
+          sessionID: session.id,
+          permission: opts.permissionType || 'edit',
+          patterns: opts.permissionPatterns || ['*'],
+          metadata: opts.permissionMetadata || {},
+          always: []
+        });
+      }
+      if (!opts.onlyPermission) {
+        state.questions.push({
+          id: `que_${++state.queSeq}`,
+          sessionID: session.id,
+          questions: [{ question: 'Продолжить?', header: 'q', options: [] }]
+        });
+      }
       return;
     }
     session.status = { type: 'busy' };
@@ -1397,6 +1414,10 @@ test('code e2e: finish=tool-calls при статусе busy не финальн
     requiredCodeResultMeta(res);
     assert.strictEqual(res.meta.outcome, 'ok', res.text);
     assert.strictEqual(res.meta.branch, 'agent/code-tc-1');
+    assert.deepStrictEqual(res.meta.tokens, {
+      total: 20, input: 12, output: 8, reasoning: 0, cache: { read: 0, write: 0 }, steps: 2
+    });
+    assert.strictEqual(res.meta.cost, 0.002);
     assert.deepStrictEqual(res.meta.files, ['src/a.txt', 'src/new.txt']);
     assert.match(res.text, /Готово: изменения внесены/);
     assert.strictEqual(refExists(repo.bare, 'refs/heads/agent/code-tc-1'), res.meta.commit);
@@ -1432,6 +1453,77 @@ test('code e2e: первый GET /mcp с каталогом задачи ждё�
     assert.strictEqual(res.meta.outcome, 'ok', res.text);
     assert.deepStrictEqual(res.meta.files, []);
     assert.strictEqual(ctx.codeOc.state.sessionRequests.length, 1);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+
+test('code e2e: отклонённый permission и пустой ответ — понятная причина остановки, error, diff не публикуется', async () => {
+  const repo = makeRepo();
+  const ctx = await setupCode({
+    repo,
+    codeOc: ({
+      mode: 'interactions-empty',
+      permissionType: 'external_directory /secret/path',
+      permissionPatterns: ['/secret/path'],
+      permissionMetadata: { command: 'rm -rf /secret' }
+    })
+  });
+  try {
+    await seedTask(ctx.hub, {
+      id: 'code-denied-perm-1',
+      meta: { task: 'code', authenticated_as: 'claude', base_sha: repo.base }
+    });
+    const run = await runCodeWorker(ctx.env);
+    assert.strictEqual(run.code, 0, run.stderr + run.stdout);
+    const res = await findClaim(ctx.hub, 'res-code-denied-perm-1');
+    assert.ok(res, 'res missing');
+    requiredCodeResultMeta(res);
+    assert.strictEqual(res.meta.outcome, 'error');
+    assert.strictEqual(res.text, 'Остановлено: отклонён запрос разрешения external_directory');
+    assert.doesNotMatch(res.text, /\/secret|rm -rf|Пустой ответ/);
+    assert.strictEqual(res.meta.branch, null);
+    assert.strictEqual(res.meta.commit, null);
+    assert.deepStrictEqual(res.meta.files, []);
+    assert.deepStrictEqual(res.meta.tokens, {
+      total: 5, input: 5, output: 0, reasoning: 0, cache: { read: 0, write: 0 }, steps: 1
+    });
+    assert.strictEqual(res.meta.cost, 0.001);
+    assert.strictEqual(ctx.codeOc.state.permissions[0].reply, 'reject');
+    assert.strictEqual(ctx.codeOc.state.questions[0].rejected, true);
+    assert.strictEqual(refExists(repo.bare, 'refs/heads/agent/code-denied-perm-1'), null);
+    const calls = helperCalls(ctx.helperLog).map(c => c.action);
+    assert.strictEqual(calls.includes('collect'), false, 'diff must not be collected');
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('code e2e: отклонённый вопрос и пустой ответ — причина остановки question, error, diff не публикуется', async () => {
+  const repo = makeRepo();
+  const ctx = await setupCode({
+    repo,
+    codeOc: { mode: 'interactions-empty', onlyQuestion: true }
+  });
+  try {
+    await seedTask(ctx.hub, {
+      id: 'code-denied-q-1',
+      meta: { task: 'code', authenticated_as: 'claude', base_sha: repo.base }
+    });
+    const run = await runCodeWorker(ctx.env);
+    assert.strictEqual(run.code, 0, run.stderr + run.stdout);
+    const res = await findClaim(ctx.hub, 'res-code-denied-q-1');
+    assert.ok(res, 'res missing');
+    requiredCodeResultMeta(res);
+    assert.strictEqual(res.meta.outcome, 'error');
+    assert.strictEqual(res.text, 'Остановлено: отклонён запрос разрешения question');
+    assert.strictEqual(res.meta.branch, null);
+    assert.deepStrictEqual(res.meta.files, []);
+    assert.strictEqual(ctx.codeOc.state.questions[0].rejected, true);
+    assert.strictEqual(refExists(repo.bare, 'refs/heads/agent/code-denied-q-1'), null);
+    const calls = helperCalls(ctx.helperLog).map(c => c.action);
+    assert.strictEqual(calls.includes('collect'), false, 'diff must not be collected');
   } finally {
     await ctx.cleanup();
   }
