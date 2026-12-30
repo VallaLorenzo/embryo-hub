@@ -206,6 +206,35 @@ function startFakeOpencode(opts = {}) {
       session.status = { type: 'idle' };
       return;
     }
+    if (mode === 'multi-step') {
+      addAssistant(session, {
+        cost: 0.001,
+        tokens: { total: 99, input: 99, output: 99, reasoning: 99, cache: { read: 99, write: 99 } },
+        finish: 'tool-calls'
+      }, [
+        {
+          type: 'step-finish',
+          reason: 'tool-calls',
+          cost: 0.001,
+          tokens: { total: 10, input: 6, output: 4, reasoning: 0, cache: { read: 1, write: 0 } }
+        }
+      ]);
+      addAssistant(session, {
+        cost: 0.002,
+        tokens: { total: 999, input: 999, output: 999, reasoning: 999, cache: { read: 999, write: 999 } },
+        finish: 'stop'
+      }, [
+        {
+          type: 'step-finish',
+          reason: 'stop',
+          cost: 0.002,
+          tokens: { total: 20, input: 12, output: 8, reasoning: 1, cache: { read: 2, write: 1 } }
+        },
+        { type: 'text', text: opts.reply || 'многошаговый ответ' }
+      ]);
+      session.status = { type: 'idle' };
+      return;
+    }
     addAssistant(session, {
       cost: 0.002,
       tokens: { total: 20, input: 12, output: 8, reasoning: 0, cache: { read: 0, write: 0 } }
@@ -602,6 +631,70 @@ test('unit: classifyOpencodeResponse distinguishes ok/limit/error/empty', () => 
   assert.strictEqual(worker.classifyOpencodeResponse(retryLimit).outcome, 'limit');
 });
 
+test('unit: summarizeSessionUsage суммирует все assistant-сообщения, step-finish вместо info, steps и null без данных', () => {
+  const tokens = (over) => ({
+    total: 0, input: 0, output: 0, reasoning: 0,
+    cache: { read: 0, write: 0 },
+    ...over
+  });
+  const messages = [
+    {
+      info: {
+        role: 'assistant',
+        cost: 0.5,
+        tokens: tokens({ total: 100, input: 60, output: 30, reasoning: 10, cache: { read: 1, write: 1 } })
+      },
+      parts: [
+        {
+          type: 'step-finish',
+          reason: 'tool-calls',
+          cost: 0.2,
+          tokens: tokens({ total: 30, input: 20, output: 8, reasoning: 2, cache: { read: 1, write: 0 } })
+        },
+        {
+          type: 'step-finish',
+          reason: 'tool-calls',
+          cost: 0.3,
+          tokens: tokens({ total: 20, input: 10, output: 8, reasoning: 2, cache: { read: 1, write: 0 } })
+        }
+      ]
+    },
+    {
+      info: {
+        role: 'assistant',
+        cost: 0.002,
+        tokens: tokens({ total: 20, input: 12, output: 8, reasoning: 0 })
+      },
+      parts: [{ type: 'text', text: 'итог' }]
+    },
+    { info: { role: 'user' }, parts: [{ type: 'text', text: 'задача' }] }
+  ];
+  const res = worker.summarizeSessionUsage(messages);
+  assert.deepStrictEqual(res.tokens, {
+    total: 70,
+    input: 42,
+    output: 24,
+    reasoning: 4,
+    cache: { read: 2, write: 0 },
+    steps: 3
+  });
+  assert.strictEqual(res.cost, 0.502);
+
+  assert.deepStrictEqual(worker.summarizeSessionUsage([]), { tokens: null, cost: null });
+  assert.deepStrictEqual(
+    worker.summarizeSessionUsage([{ info: { role: 'assistant' }, parts: [] }]),
+    { tokens: null, cost: null }
+  );
+  assert.deepStrictEqual(
+    worker.summarizeSessionUsage([{ info: { role: 'assistant', tokens: {} }, parts: [] }]),
+    { tokens: null, cost: null }
+  );
+  assert.deepStrictEqual(
+    worker.summarizeSessionUsage([{ info: { role: 'assistant', cost: 0.01 }, parts: [] }]),
+    { tokens: null, cost: 0.01 }
+  );
+});
+
 test('unit: isRecoveryDue ждёт deadline + recoveryGraceMs и умеет fallback created_at', () => {
   const cfg = { taskTimeoutMs: 1000, recoveryGraceMs: 5000 };
   const now = Date.parse('2026-12-28T10:00:10.000Z');
@@ -680,7 +773,7 @@ test('e2e: успех — acc/res, meta, модель из конфига, за�
     assert.ok(!Number.isNaN(Date.parse(res.meta.started_at)));
     assert.ok(!Number.isNaN(Date.parse(res.meta.finished_at)));
     assert.strictEqual(res.meta.attempts, 1);
-    assert.deepStrictEqual(res.meta.tokens, { total: 20, input: 12, output: 8, reasoning: 0, cache: { read: 0, write: 0 } });
+    assert.deepStrictEqual(res.meta.tokens, { total: 20, input: 12, output: 8, reasoning: 0, cache: { read: 0, write: 0 }, steps: 1 });
     assert.strictEqual(res.meta.cost, 0.002);
     assert.match(res.text, /Готовый ответ модели/);
     assert.ok(res.text.length <= 8000);
@@ -776,6 +869,33 @@ test('e2e: OPENCODE_AGENT без OPENCODE_MODEL не подставляет мо
     assert.strictEqual(res.meta.outcome, 'ok');
     assert.strictEqual(res.meta.model, 'agent-model');
     assert.match(res.text, /Ответ модели агента/);
+  } finally {
+    await cleanup();
+  }
+});
+
+
+test('e2e: токены и стоимость суммируются по всем assistant-сообщениям и step-finish', async () => {
+  const { hub, oc, cleanup } = await setup({ mode: 'multi-step', reply: 'шаги завершены' });
+  try {
+    const taskId = 'task-multistep-1';
+    await seedTask(hub, { id: taskId });
+    const r = await runWorker(hub.url, oc.url);
+    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
+    const res = await findClaim(hub, 'res-' + taskId);
+    assert.ok(res);
+    requiredResultMeta(res);
+    assert.strictEqual(res.meta.outcome, 'ok');
+    assert.deepStrictEqual(res.meta.tokens, {
+      total: 30,
+      input: 18,
+      output: 12,
+      reasoning: 1,
+      cache: { read: 3, write: 1 },
+      steps: 2
+    });
+    assert.strictEqual(res.meta.cost, 0.003);
+    assert.match(res.text, /шаги завершены/);
   } finally {
     await cleanup();
   }
