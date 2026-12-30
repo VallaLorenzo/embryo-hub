@@ -15,6 +15,9 @@ const { spawnSync } = require('node:child_process');
 const hubMerge = require('./hub-merge.js');
 
 const MAX_TEXT_CHARS = 8000;
+const HEARTBEAT_INTERVAL_MS = 60 * 1000;
+const HEARTBEAT_ERROR_LOG_INTERVAL_MS = 10 * 60 * 1000;
+const HEARTBEAT_TIMEOUT_MS = 5000;
 
 // Признаки лимита провайдера. Слово exceeded само по себе слишком широкое
 // (например, «context length exceeded» — это ошибка, а не лимит free tier),
@@ -32,6 +35,7 @@ const DEFAULTS = {
   hubHttpTimeoutMs: 60000,
   hubRetryDelaysMs: [5000, 15000, 30000, 60000],
   opencodeHttpTimeoutMs: 15000,
+  heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS,
   stateFile: path.join(os.homedir(), '.local', 'state', 'hub-worker', 'pending.json'),
   // Режим «код» (task-hub-worker-code-1).
   codeOpencodeUrl: 'http://127.0.0.1:4098',
@@ -114,6 +118,13 @@ const CODE_SYSTEM_PROMPT = [
   'В конце ответь текстом: что сделано и какие файлы изменены. Проверку тестами воркер не подтверждает.'
 ].join('\n');
 
+function sanitizeWorkerId(value) {
+  let s = String(value == null ? '' : value).trim().replace(/[^A-Za-z0-9._-]+/g, '-');
+  s = s.replace(/^-+|-+$/g, '');
+  if (!s) s = 'worker';
+  return s.slice(0, 64);
+}
+
 function parseList(value) {
   return String(value == null ? '' : value)
     .split(/[\s,]+/)
@@ -157,6 +168,10 @@ function loadConfig(env = process.env) {
   const hubUrl = String(env.HUB_URL || DEFAULTS.hubUrl).replace(/\/+$/, '');
   const agent = String(env.WORKER_AGENT || DEFAULTS.agent).trim();
   const hubKey = String(env.HUB_API_KEY || '').trim();
+  const rawWorkerId = env.WORKER_ID !== undefined && String(env.WORKER_ID).trim() !== ''
+    ? env.WORKER_ID
+    : os.hostname();
+  const workerId = sanitizeWorkerId(rawWorkerId);
   const taskAuthors = parseList(env.TASK_AUTHORS);
   const opencodeUrl = String(env.OPENCODE_URL || DEFAULTS.opencodeUrl).replace(/\/+$/, '');
   const opencodePassword = String(env.OPENCODE_SERVER_PASSWORD || '');
@@ -233,6 +248,17 @@ function loadConfig(env = process.env) {
   }
   if (!Number.isFinite(opencodeHttpTimeoutMs) || opencodeHttpTimeoutMs <= 0) {
     throw new Error('OPENCODE_HTTP_TIMEOUT_MS must be a positive number');
+  }
+
+  let heartbeatIntervalMs = DEFAULTS.heartbeatIntervalMs;
+  for (const name of ['WORKER_HEARTBEAT_INTERVAL_MS', 'HEARTBEAT_INTERVAL_MS']) {
+    if (env[name] !== undefined && env[name] !== '') {
+      heartbeatIntervalMs = Number(env[name]);
+      break;
+    }
+  }
+  if (!Number.isFinite(heartbeatIntervalMs) || heartbeatIntervalMs <= 0) {
+    throw new Error('WORKER_HEARTBEAT_INTERVAL_MS must be a positive number');
   }
 
   const stateFile = env.WORKER_STATE_FILE
@@ -360,6 +386,8 @@ function loadConfig(env = process.env) {
     hubUrl,
     agent,
     hubKey,
+    workerId,
+    heartbeatIntervalMs,
     taskAuthors,
     opencodeUrl,
     opencodePassword,
@@ -739,6 +767,199 @@ async function hubGetThread(cfg, id) {
     throw err;
   }
   return res.json && typeof res.json === 'object' ? res.json : null;
+}
+
+function detectCodeCommit(env = process.env) {
+  const fromEnv = String(env.RENDER_GIT_COMMIT || '').trim();
+  if (fromEnv) return fromEnv.slice(0, 128);
+  try {
+    const res = spawnSync('git', ['-C', path.join(__dirname, '..'), 'rev-parse', 'HEAD'], {
+      encoding: 'utf8',
+      timeout: 1000
+    });
+    if (!res.error && res.status === 0) {
+      const sha = String(res.stdout || '').trim();
+      if (/^[0-9a-fA-F]{7,64}$/.test(sha)) return sha;
+    }
+  } catch { /* best effort */ }
+  return null;
+}
+
+function readMergeStatus(cfg) {
+  try {
+    const mergeCfg = hubMerge.loadConfig(process.env, cfg || {});
+    const enabled = hubMerge.isEnabled(mergeCfg);
+    let phases = [];
+    try {
+      const state = hubMerge.loadState(mergeCfg);
+      const set = new Set();
+      for (const task of Object.values((state && state.tasks) || {})) {
+        if (task && typeof task.phase === 'string') set.add(task.phase);
+      }
+      phases = Array.from(set);
+    } catch { /* ignore state errors */ }
+    if (enabled && phases.length === 0) phases = ['idle'];
+    return { enabled, phases };
+  } catch {
+    return { enabled: false, phases: [] };
+  }
+}
+
+// Отдельный пульс в /workers/heartbeat. Ошибки/404 не влияют на задачи и
+// слияние; в журнал пишется не чаще раза в 10 минут; секреты и пути не отправляются.
+function createHeartbeatController(cfg, opts = {}) {
+  const log = opts.log || defaultLog;
+  const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
+  const intervalMs = Number.isFinite(opts.intervalMs) ? opts.intervalMs : cfg.heartbeatIntervalMs;
+
+  const modelForMode = (mode) => {
+    if (mode === 'code') {
+      if (cfg.codeModel && cfg.codeModel.providerID && cfg.codeModel.modelID) {
+        return `${cfg.codeModel.providerID}/${cfg.codeModel.modelID}`;
+      }
+      return cfg.opencodeModel || null;
+    }
+    if (cfg.opencodeModel) return cfg.opencodeModel;
+    if (cfg.codeModel && cfg.codeModel.providerID && cfg.codeModel.modelID) {
+      return `${cfg.codeModel.providerID}/${cfg.codeModel.modelID}`;
+    }
+    return null;
+  };
+
+  const status = {
+    code_commit: detectCodeCommit(),
+    modes: ['worker', ...(cfg.codeEnabled ? ['code'] : [])],
+    state: 'idle',
+    task: null,
+    model: modelForMode('worker'),
+    last_outcome: null,
+    last_outcome_at: null,
+    last_limit_at: null
+  };
+
+  let timer = null;
+  let stopped = true;
+  let activeAbort = null;
+  let chain = Promise.resolve();
+  let lastErrorLogMs = -Infinity;
+
+  function logFailure(reason) {
+    const t = now();
+    if (t - lastErrorLogMs < HEARTBEAT_ERROR_LOG_INTERVAL_MS) return;
+    lastErrorLogMs = t;
+    log(`heartbeat failed: ${reason}`);
+  }
+
+  function buildPayload() {
+    const payload = {
+      worker_id: cfg.workerId,
+      modes: status.modes.slice(),
+      state: status.state,
+      merge: readMergeStatus(cfg)
+    };
+    if (status.code_commit) payload.code_commit = status.code_commit;
+    if (status.model) payload.model = status.model;
+    if (status.task) payload.task = { ...status.task };
+    if (status.last_outcome !== null) payload.last_outcome = status.last_outcome;
+    if (status.last_outcome_at) payload.last_outcome_at = status.last_outcome_at;
+    if (status.last_limit_at) payload.last_limit_at = status.last_limit_at;
+    return payload;
+  }
+
+  async function sendPayload(payload) {
+    const ctrl = new AbortController();
+    activeAbort = ctrl;
+    const timeoutMs = Math.min(Number(cfg.hubHttpTimeoutMs) || HEARTBEAT_TIMEOUT_MS, HEARTBEAT_TIMEOUT_MS);
+    const timerHandle = setTimeout(() => ctrl.abort(), timeoutMs);
+    if (timerHandle.unref) timerHandle.unref();
+    try {
+      const res = await fetch(cfg.hubUrl + '/workers/heartbeat', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${cfg.hubKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(payload),
+        signal: ctrl.signal
+      });
+      try { await res.text(); } catch { /* ignore */ }
+      if (!res.ok) logFailure(`HTTP ${res.status}`);
+    } catch (err) {
+      if (ctrl.signal.aborted) logFailure('timeout');
+      else logFailure(err && (err.code || err.name) ? String(err.code || err.name) : 'network error');
+    } finally {
+      clearTimeout(timerHandle);
+      if (activeAbort === ctrl) activeAbort = null;
+    }
+  }
+
+  function beatNow() {
+    if (stopped) return chain;
+    const payload = buildPayload();
+    chain = chain.then(() => {
+      if (stopped) return;
+      return sendPayload(payload);
+    }).catch(() => {});
+    return chain;
+  }
+
+  function start() {
+    if (timer) return;
+    stopped = false;
+    beatNow();
+    timer = setInterval(() => { beatNow(); }, intervalMs);
+    if (timer.unref) timer.unref();
+  }
+
+  async function stop({ flushMs = 0 } = {}) {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+    if (flushMs > 0) {
+      let handle = null;
+      const timeout = new Promise(resolve => { handle = setTimeout(resolve, flushMs); });
+      try {
+        await Promise.race([chain, timeout]);
+      } finally {
+        if (handle) clearTimeout(handle);
+      }
+    }
+    stopped = true;
+    if (activeAbort) {
+      try { activeAbort.abort(); } catch { /* best effort */ }
+    }
+  }
+
+  function onAccept({ id, mode, started_at, deadline }) {
+    const m = mode === 'code' ? 'code' : 'worker';
+    status.state = 'busy';
+    status.model = modelForMode(m) || status.model;
+    status.task = { id, mode: m, stage: 'accepted', started_at, deadline };
+    beatNow();
+  }
+
+  function onFinish({ outcome } = {}) {
+    status.state = 'idle';
+    status.task = null;
+    if (outcome !== undefined && outcome !== null) {
+      status.last_outcome = String(outcome);
+      const at = new Date(now()).toISOString();
+      status.last_outcome_at = at;
+      if (status.last_outcome === 'limit') status.last_limit_at = at;
+    }
+    beatNow();
+  }
+
+  return {
+    start,
+    stop,
+    beatNow,
+    onAccept,
+    onFinish,
+    buildPayload,
+    getStatus: () => ({ ...status, task: status.task ? { ...status.task } : null })
+  };
 }
 
 function findMessageInThread(thread, id) {
@@ -1680,7 +1901,7 @@ async function waitForPrompt(cfg, client, sessionId, body, deadlineMs, opts = {}
   }
 }
 
-async function executeAcceptedTask(cfg, task, oc, acceptedThisRun, log) {
+async function executeAcceptedTask(cfg, task, oc, acceptedThisRun, log, heartbeat) {
   const acceptedAtMs = Date.now();
   const deadlineIso = new Date(acceptedAtMs + cfg.taskTimeoutMs).toISOString();
   const nonce = crypto.randomBytes(12).toString('hex');
@@ -1708,6 +1929,11 @@ async function executeAcceptedTask(cfg, task, oc, acceptedThisRun, log) {
   acceptedThisRun.add(task.id);
   const startedAt = new Date().toISOString();
   log(`accepted ${task.id}${acc.id !== baseAcc.id ? ` (fallback id ${acc.id})` : ''}; session starting`);
+  if (heartbeat) {
+    heartbeat.onAccept({ id: task.id, mode: 'worker', started_at: startedAt, deadline: deadlineIso });
+  }
+  let heartbeatOutcome = 'error';
+  try {
 
   let session;
   try {
@@ -1734,6 +1960,7 @@ async function executeAcceptedTask(cfg, task, oc, acceptedThisRun, log) {
         cost: null
       })
     };
+    heartbeatOutcome = 'error';
     const delivery = await deliverOutcome(cfg, res, log);
     return { status: 'done', outcome: 'error', delivered: delivery.delivered };
   }
@@ -1845,9 +2072,13 @@ async function executeAcceptedTask(cfg, task, oc, acceptedThisRun, log) {
       cost
     })
   };
+  heartbeatOutcome = outcome;
   const delivery = await deliverOutcome(cfg, result, log);
   log(`task ${task.id}: outcome=${outcome} delivered=${delivery.delivered}`);
   return { status: 'done', outcome, delivered: delivery.delivered, savedPending: !!delivery.savedPending };
+  } finally {
+    if (heartbeat) heartbeat.onFinish({ outcome: heartbeatOutcome });
+  }
 }
 
 // Режим «код» (ТЗ task-hub-worker-code-1, п.3-5). Задача meta.task="code":
@@ -1855,7 +2086,7 @@ async function executeAcceptedTask(cfg, task, oc, acceptedThisRun, log) {
 // сессия OpenCode, привязанная к /home/agent/work/<taskid> ->
 // prompt_async без tools/permission, отклонение permission/question ->
 // helper collect (бинарный diff) -> публикация в agent/<taskid> -> res-.
-async function executeAcceptedCodeTask(cfg, task, oc, acceptedThisRun, log) {
+async function executeAcceptedCodeTask(cfg, task, oc, acceptedThisRun, log, heartbeat) {
   const acceptedAtMs = Date.now();
   const taskId = task.id;
   const meta = task.meta && typeof task.meta === 'object' ? task.meta : {};
@@ -1891,6 +2122,15 @@ async function executeAcceptedCodeTask(cfg, task, oc, acceptedThisRun, log) {
   acceptedThisRun.add(taskId);
   const startedAt = new Date().toISOString();
   log(`accepted code task ${taskId}${acc.id !== baseAcc.id ? ` (fallback id ${acc.id})` : ''}; helper prepare`);
+  if (heartbeat) {
+    heartbeat.onAccept({ id: taskId, mode: 'code', started_at: startedAt, deadline: deadlineIso });
+  }
+  let heartbeatFinished = false;
+  const notifyFinish = (outcome) => {
+    if (heartbeatFinished) return;
+    heartbeatFinished = true;
+    if (heartbeat) heartbeat.onFinish({ outcome });
+  };
 
   const finish = async (outcome, text, fields = {}) => {
     const result = {
@@ -1916,9 +2156,13 @@ async function executeAcceptedCodeTask(cfg, task, oc, acceptedThisRun, log) {
         files: Array.isArray(fields.files) ? fields.files : []
       })
     };
-    const delivery = await deliverOutcome(cfg, result, log);
-    log(`code task ${taskId}: outcome=${outcome} delivered=${delivery.delivered}`);
-    return { status: 'done', outcome, delivered: delivery.delivered, savedPending: !!delivery.savedPending };
+    try {
+      const delivery = await deliverOutcome(cfg, result, log);
+      log(`code task ${taskId}: outcome=${outcome} delivered=${delivery.delivered}`);
+      return { status: 'done', outcome, delivered: delivery.delivered, savedPending: !!delivery.savedPending };
+    } finally {
+      notifyFinish(outcome);
+    }
   };
   const cleanupWorkspace = () => {
     if (!idSafe || !cfg.codeEnabled) return;
@@ -2093,6 +2337,7 @@ async function executeAcceptedCodeTask(cfg, task, oc, acceptedThisRun, log) {
       return await finish('error', `Внутренняя ошибка режима «код»: ${formatError(err)}. Публикация не подтверждена.`, { base: baseHttp });
     } catch (finishErr) {
       log(`code task ${taskId}: failed to deliver error outcome: ${formatError(finishErr)}`);
+      notifyFinish('error');
       return { status: 'done', outcome: 'error', delivered: false };
     }
   } finally {
@@ -2103,6 +2348,7 @@ async function executeAcceptedCodeTask(cfg, task, oc, acceptedThisRun, log) {
 async function runCycle(cfg, runtime = {}) {
   const log = runtime.log || defaultLog;
   const acceptedThisRun = runtime.acceptedThisRun || new Set();
+  const heartbeat = runtime.heartbeat || null;
   const summary = { flushed: 0, recovered: 0, processed: 0, outcome: null };
 
   // Этап 2: автослияние одобренных code-веток (выключено по умолчанию).
@@ -2219,7 +2465,7 @@ async function runCycle(cfg, runtime = {}) {
       summary.opencodeError = true;
       return summary;
     }
-    const r = await executeAcceptedTask(cfg, task, oc, acceptedThisRun, log);
+    const r = await executeAcceptedTask(cfg, task, oc, acceptedThisRun, log, heartbeat);
     if (r.status === 'taken') continue;
     if (r.status === 'accept-failed') {
       summary.acceptError = r.error || true;
@@ -2252,7 +2498,7 @@ async function runCycle(cfg, runtime = {}) {
       summary.codeOpencodeError = true;
       return summary;
     }
-    const r = await executeAcceptedCodeTask(cfg, task, oc, acceptedThisRun, log);
+    const r = await executeAcceptedCodeTask(cfg, task, oc, acceptedThisRun, log, heartbeat);
     if (r.status === 'taken') continue;
     if (r.status === 'accept-failed') {
       summary.codeAcceptError = r.error || true;
@@ -2281,6 +2527,8 @@ const USAGE = [
   '  HUB_URL                  (по умолчанию https://embryo-hub.onrender.com)',
   '  HUB_API_KEY              ключ воркера в хабе (обязателен)',
   '  WORKER_AGENT             паспорт воркера (по умолчанию deepseek)',
+  '  WORKER_ID                id воркера для реестра (по умолчанию hostname)',
+  '  WORKER_HEARTBEAT_INTERVAL_MS интервал пульса (по умолчанию 60000)',
   '  TASK_AUTHORS             список паспортов авторов задач через запятую (обязателен для приёма задач)',
   '  OPENCODE_URL             http://127.0.0.1:<port> (обязательно 127.0.0.1)',
   '  OPENCODE_SERVER_PASSWORD пароль opencode serve (обязателен)',
@@ -2343,13 +2591,19 @@ async function main(argv = process.argv.slice(2)) {
     released = true;
     try { lock.release(); } catch { /* best effort */ }
   };
-  const onSignal = () => { release(); process.exit(0); };
+  const heartbeat = createHeartbeatController(cfg, { log });
+  const onSignal = () => {
+    try { heartbeat.stop(); } catch { /* best effort */ }
+    release();
+    process.exit(0);
+  };
   process.once('exit', release);
   process.once('SIGINT', onSignal);
   process.once('SIGTERM', onSignal);
+  heartbeat.start();
   try {
     if (once) {
-      const res = await runCycle(cfg, { log, acceptedThisRun });
+      const res = await runCycle(cfg, { log, acceptedThisRun, heartbeat });
       let pendingLeft = 0;
       try { pendingLeft = loadPending(cfg.stateFile).length; } catch { /* ignore */ }
       if (res.hubError || res.opencodeError || res.acceptError ||
@@ -2360,13 +2614,14 @@ async function main(argv = process.argv.slice(2)) {
     log(`loop start: agent=${cfg.agent} poll=${cfg.pollIntervalMs}ms taskTimeout=${cfg.taskTimeoutMs}ms`);
     while (true) {
       try {
-        await runCycle(cfg, { log, acceptedThisRun });
+        await runCycle(cfg, { log, acceptedThisRun, heartbeat });
       } catch (err) {
         log('cycle error:', formatError(err));
       }
       await sleep(cfg.pollIntervalMs);
     }
   } finally {
+    await heartbeat.stop({ flushMs: once ? 1000 : 0 });
     release();
     process.removeListener('exit', release);
     process.removeListener('SIGINT', onSignal);
@@ -2384,6 +2639,10 @@ module.exports = {
   buildWorkerTools,
   parseList,
   parseModelConfig,
+  sanitizeWorkerId,
+  detectCodeCommit,
+  readMergeStatus,
+  createHeartbeatController,
   assertLoopbackUrl,
   loadConfig,
   validateConfig,
