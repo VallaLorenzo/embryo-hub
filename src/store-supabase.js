@@ -29,7 +29,7 @@ if (connectionString) {
     host: process.env.DB_HOST || 'aws-0-eu-west-1.pooler.supabase.com',
     port: parseInt(process.env.DB_PORT || '5432'),
     user: process.env.DB_USER || 'postgres.bbybbyfrblpallppbqqn',
-    password: process.env.DB_PASSWORD || '#2PqYH6f3Y?3vcQ',
+    password: process.env.DB_PASSWORD,
     database: process.env.DB_NAME || 'postgres',
     ssl: { rejectUnauthorized: false },
     max: 10,
@@ -108,6 +108,42 @@ async function ensureSchema() {
       )`
     );
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_coordinator_digests_created ON coordinator_digests(created_at)`);
+
+    await pool.query(
+      `CREATE TABLE IF NOT EXISTS hub_state (
+        owner VARCHAR(128) NOT NULL DEFAULT '',
+        namespace VARCHAR(64) NOT NULL,
+        key VARCHAR(128) NOT NULL,
+        value JSONB NOT NULL,
+        version INTEGER NOT NULL,
+        ttl_seconds INTEGER,
+        expires_at TIMESTAMP WITH TIME ZONE,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        deleted_at TIMESTAMP WITH TIME ZONE,
+        PRIMARY KEY (owner, namespace, key)
+      )`
+    );
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_hub_state_live ON hub_state(owner, namespace) WHERE deleted_at IS NULL`);
+
+    await pool.query(
+      `CREATE TABLE IF NOT EXISTS hub_state_log (
+        id BIGSERIAL PRIMARY KEY,
+        owner VARCHAR(128) NOT NULL DEFAULT '',
+        namespace VARCHAR(64) NOT NULL,
+        key VARCHAR(128) NOT NULL,
+        version INTEGER NOT NULL,
+        action VARCHAR(16) NOT NULL,
+        actor VARCHAR(128) NOT NULL,
+        at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        old_value JSONB,
+        new_value JSONB
+      )`
+    );
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_hub_state_log_entry ON hub_state_log(owner, namespace, key, version)`);
+
+    await pool.query(`ALTER TABLE hub_state ENABLE ROW LEVEL SECURITY`);
+    await pool.query(`ALTER TABLE hub_state_log ENABLE ROW LEVEL SECURITY`);
   })();
 
   schemaPromise.catch(err => {
@@ -452,6 +488,261 @@ async function getCoordinatorDigests({ limit = 20 } = {}) {
   }));
 }
 
+function stateError(code, message, extra = {}) {
+  const err = new Error(message);
+  err.name = 'StateError';
+  err.code = code;
+  if (extra.current_version !== undefined) {
+    err.current_version = extra.current_version;
+    err.version = extra.current_version;
+  }
+  Object.assign(err, extra);
+  return err;
+}
+
+function stateConflict(currentVersion) {
+  return stateError('conflict', `Conflict: current version is ${currentVersion}`, {
+    current_version: currentVersion
+  });
+}
+
+function stateLimitError() {
+  return stateError('limit', 'Limit: too many live keys', { limit: 100 });
+}
+
+function toIso(value) {
+  if (value === null || value === undefined) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toISOString();
+}
+
+function normalizeStateRow(row) {
+  return {
+    owner: row.owner || '',
+    namespace: row.namespace,
+    key: row.key,
+    value: row.value,
+    version: Number(row.version),
+    ttl_seconds: row.ttl_seconds === null || row.ttl_seconds === undefined ? null : Number(row.ttl_seconds),
+    expires_at: toIso(row.expires_at),
+    created_at: toIso(row.created_at),
+    updated_at: toIso(row.updated_at),
+    deleted_at: toIso(row.deleted_at),
+    live: !row.deleted_at
+  };
+}
+
+const STATE_SELECT_COLUMNS =
+  'owner, namespace, key, value, version, ttl_seconds, expires_at, created_at, updated_at, deleted_at';
+
+const STATE_RETURNING_COLUMNS =
+  'owner, namespace, key, value, version, ttl_seconds, expires_at, created_at, updated_at';
+
+const STATE_UPDATE_SQL =
+  `UPDATE hub_state
+   SET value = $4, version = $5, ttl_seconds = $6, expires_at = $7, updated_at = $8, deleted_at = NULL
+   WHERE owner = $1 AND namespace = $2 AND key = $3 AND version = $9 AND deleted_at IS NULL
+   RETURNING ${STATE_RETURNING_COLUMNS}`;
+
+const STATE_RESURRECT_SQL =
+  `UPDATE hub_state
+   SET value = $4, version = $5, ttl_seconds = $6, expires_at = $7, updated_at = $8, deleted_at = NULL
+   WHERE owner = $1 AND namespace = $2 AND key = $3 AND version = $9 AND deleted_at IS NOT NULL
+   RETURNING ${STATE_RETURNING_COLUMNS}`;
+
+const STATE_DELETE_SQL =
+  `UPDATE hub_state
+   SET deleted_at = $4, version = $5, updated_at = $4
+   WHERE owner = $1 AND namespace = $2 AND key = $3 AND version = $6 AND deleted_at IS NULL
+   RETURNING ${STATE_RETURNING_COLUMNS}, deleted_at`;
+
+const STATE_INSERT_SQL =
+  `INSERT INTO hub_state (owner, namespace, key, value, version, ttl_seconds, expires_at, created_at, updated_at, deleted_at)
+   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL)
+   ON CONFLICT (owner, namespace, key) DO NOTHING
+   RETURNING ${STATE_RETURNING_COLUMNS}`;
+
+const STATE_LOG_INSERT_SQL =
+  `INSERT INTO hub_state_log (owner, namespace, key, version, action, actor, at, old_value, new_value)
+   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`;
+
+async function fetchStateRow(client, owner, namespace, key) {
+  const result = await client.query(
+    `SELECT ${STATE_SELECT_COLUMNS} FROM hub_state WHERE owner = $1 AND namespace = $2 AND key = $3`,
+    [owner, namespace, key]
+  );
+  return result.rows[0] || null;
+}
+
+async function countLiveStateKeys(client, owner, namespace) {
+  const result = await client.query(
+    'SELECT COUNT(*)::int AS count FROM hub_state WHERE owner = $1 AND namespace = $2 AND deleted_at IS NULL',
+    [owner, namespace]
+  );
+  return Number(result.rows[0] && result.rows[0].count) || 0;
+}
+
+async function lockStateNamespace(client, owner, namespace) {
+  await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [JSON.stringify([owner, namespace])]);
+}
+
+async function listState({ owner, namespaces }) {
+  await ensureSchema();
+  const result = await pool.query(
+    `SELECT ${STATE_SELECT_COLUMNS}
+     FROM hub_state
+     WHERE owner = $1 AND namespace = ANY($2) AND deleted_at IS NULL
+     ORDER BY namespace ASC, key ASC`,
+    [owner, namespaces]
+  );
+  return result.rows.map(normalizeStateRow);
+}
+
+async function putState({ owner, namespace, key, value, expectedVersion, ttlSeconds, expiresAt, actor, now, log }) {
+  await ensureSchema();
+  const valueJson = JSON.stringify(value);
+  const nowIso = toIso(now);
+  const expiresIso = expiresAt === null || expiresAt === undefined ? null : toIso(expiresAt);
+  const expected = expectedVersion === undefined ? null : expectedVersion;
+  const ttl = ttlSeconds === undefined ? null : ttlSeconds;
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await lockStateNamespace(client, owner, namespace);
+
+    const existing = await fetchStateRow(client, owner, namespace, key);
+    const live = !!(existing && !existing.deleted_at);
+    const existingVersion = existing ? Number(existing.version) : 0;
+
+    if (expected === 0) {
+      if (live) throw stateConflict(existingVersion);
+    } else if (expected !== null) {
+      if (!live) throw stateConflict(existing ? existingVersion : 0);
+      if (existingVersion !== expected) throw stateConflict(existingVersion);
+    }
+
+    let row;
+    if (existing && !live) {
+      const count = await countLiveStateKeys(client, owner, namespace);
+      if (count >= 100) throw stateLimitError();
+      const newVersion = existingVersion + 1;
+      const updated = await client.query(STATE_RESURRECT_SQL, [
+        owner, namespace, key, valueJson, newVersion, ttl, expiresIso, nowIso, existingVersion
+      ]);
+      if (updated.rows.length === 0) {
+        const current = await fetchStateRow(client, owner, namespace, key);
+        throw stateConflict(current ? Number(current.version) : 0);
+      }
+      row = updated.rows[0];
+    } else if (existing && live) {
+      const newVersion = existingVersion + 1;
+      const updated = await client.query(STATE_UPDATE_SQL, [
+        owner, namespace, key, valueJson, newVersion, ttl, expiresIso, nowIso, existingVersion
+      ]);
+      if (updated.rows.length === 0) {
+        const current = await fetchStateRow(client, owner, namespace, key);
+        throw stateConflict(current ? Number(current.version) : 0);
+      }
+      row = updated.rows[0];
+    } else {
+      const count = await countLiveStateKeys(client, owner, namespace);
+      if (count >= 100) throw stateLimitError();
+      const inserted = await client.query(STATE_INSERT_SQL, [
+        owner, namespace, key, valueJson, 1, ttl, expiresIso, nowIso, nowIso
+      ]);
+      if (inserted.rows.length === 0) {
+        const current = await fetchStateRow(client, owner, namespace, key);
+        throw stateConflict(current ? Number(current.version) : 0);
+      }
+      row = inserted.rows[0];
+    }
+
+    if (log === true) {
+      const oldValueJson = existing ? JSON.stringify(existing.value) : null;
+      await client.query(STATE_LOG_INSERT_SQL, [
+        owner, namespace, key, Number(row.version), 'set', actor, nowIso, oldValueJson, valueJson
+      ]);
+    }
+
+    await client.query('COMMIT');
+    return normalizeStateRow(row);
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) { /* ignore rollback failure */ }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+async function deleteStateRecord({ owner, namespace, key, expectedVersion, actor, now, log }) {
+  await ensureSchema();
+  const nowIso = toIso(now);
+  const expected = expectedVersion === undefined ? null : expectedVersion;
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await lockStateNamespace(client, owner, namespace);
+
+    const existing = await fetchStateRow(client, owner, namespace, key);
+    const live = !!(existing && !existing.deleted_at);
+    const existingVersion = existing ? Number(existing.version) : 0;
+
+    if (!live) throw stateConflict(existing ? existingVersion : 0);
+    if (expected === 0) throw stateConflict(existingVersion);
+    if (expected !== null && existingVersion !== expected) throw stateConflict(existingVersion);
+
+    const newVersion = existingVersion + 1;
+    const updated = await client.query(STATE_DELETE_SQL, [
+      owner, namespace, key, nowIso, newVersion, existingVersion
+    ]);
+    if (updated.rows.length === 0) {
+      const current = await fetchStateRow(client, owner, namespace, key);
+      throw stateConflict(current ? Number(current.version) : 0);
+    }
+    const row = updated.rows[0];
+
+    if (log === true) {
+      const oldValueJson = JSON.stringify(existing.value);
+      await client.query(STATE_LOG_INSERT_SQL, [
+        owner, namespace, key, newVersion, 'delete', actor, nowIso, oldValueJson, null
+      ]);
+    }
+
+    await client.query('COMMIT');
+    return normalizeStateRow(row);
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) { /* ignore rollback failure */ }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+async function listStateLog({ owner, namespace, key }) {
+  await ensureSchema();
+  const result = await pool.query(
+    `SELECT owner, namespace, key, version, action, actor, at, old_value, new_value
+     FROM hub_state_log
+     WHERE owner = $1 AND namespace = $2 AND key = $3
+     ORDER BY version ASC, id ASC`,
+    [owner, namespace, key]
+  );
+  return result.rows.map(row => ({
+    owner: row.owner || '',
+    namespace: row.namespace,
+    key: row.key,
+    version: Number(row.version),
+    action: row.action,
+    actor: row.actor,
+    at: toIso(row.at),
+    old_value: row.old_value === undefined ? null : row.old_value,
+    new_value: row.new_value === undefined ? null : row.new_value
+  }));
+}
+
 // Set pool for testing (stub replacement). Not for production use.
 function setPoolForTesting(p) {
   pool = p;
@@ -467,6 +758,10 @@ module.exports = {
   getBootstrapState,
   appendCoordinatorDigest,
   getCoordinatorDigests,
+  listState,
+  putState,
+  deleteStateRecord,
+  listStateLog,
   ensureSchema,
   setPoolForTesting
 };
