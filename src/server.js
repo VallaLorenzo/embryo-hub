@@ -12,7 +12,14 @@ const { createInviteToken, verifyInviteToken, PASSPORT_SLUG_RE } = require('./in
 const { computeThreadStatus } = require('./thread-status.js');
 const { validateHideUnhideWithStore } = require('./hide-validation');
 const auth = require('./auth');
-const handleMcp = createMcpHandler({ store, readBody, sendJson });
+const workerStatus = require('./worker-status');
+const workerRegistry = workerStatus.createWorkerRegistry();
+const SERVER_STARTED_AT = Date.now();
+const getWorkerStatus = async () => {
+  const messages = await store.readAll();
+  return workerRegistry.getStatus({ messages, nowMs: Date.now(), startedAtMs: SERVER_STARTED_AT });
+};
+const handleMcp = createMcpHandler({ store, readBody, sendJson, getWorkerStatus });
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
@@ -126,16 +133,20 @@ function serveStatic(req, res) {
 
 const MAX_BODY = 1024 * 1024;
 
-function readBody(req) {
+function readBody(req, maxBytes = MAX_BODY) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     req.on('data', chunk => {
       size += chunk.length;
-      if (size <= MAX_BODY) chunks.push(chunk);
+      if (size <= maxBytes) chunks.push(chunk);
     });
     req.on('end', () => {
-      if (size > MAX_BODY) return reject(new Error('Body too large'));
+      if (size > maxBytes) {
+        const err = new Error('Body too large');
+        err.status = 413;
+        return reject(err);
+      }
       try {
         const body = Buffer.concat(chunks).toString('utf8');
         resolve(body ? JSON.parse(body) : {});
@@ -429,7 +440,7 @@ const server = http.createServer(async (req, res) => {
   const { pathname, searchParams } = url;
   
   // Serve static files for GET requests to non-API paths (/join has its own handler below)
-  if (req.method === 'GET' && pathname !== '/join' && !pathname.startsWith('/health') && !pathname.startsWith('/whoami') && !pathname.startsWith('/api') && !pathname.startsWith('/digests') && !pathname.startsWith('/mcp') && !pathname.startsWith('/messages') && !pathname.startsWith('/inbox/') && !pathname.startsWith('/thread/')) {
+  if (req.method === 'GET' && pathname !== '/join' && !pathname.startsWith('/health') && !pathname.startsWith('/whoami') && !pathname.startsWith('/api') && !pathname.startsWith('/digests') && !pathname.startsWith('/mcp') && !pathname.startsWith('/messages') && !pathname.startsWith('/inbox/') && !pathname.startsWith('/thread/') && !pathname.startsWith('/workers')) {
     return serveStatic(req, res);
   }
 
@@ -682,6 +693,36 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, authResult.status, { error: authResult.error });
     }
     const principal = authResult.principal;
+
+    // Worker registry: heartbeat requires the same write permission as a claim.
+    if (req.method === 'POST' && pathname === '/workers/heartbeat') {
+      const scopeCheck = checkScope(principal, 'claim');
+      if (!scopeCheck.ok) {
+        return sendJson(res, scopeCheck.status, { error: scopeCheck.error });
+      }
+      if (!auth.checkAllowedKind(principal, 'claim')) {
+        return sendJson(res, 403, { error: 'Forbidden: kind "claim" not allowed for this key' });
+      }
+      let body;
+      try {
+        body = await readBody(req, workerStatus.THRESHOLDS.MAX_BODY_BYTES);
+      } catch (err) {
+        return sendJson(res, err.status || 400, { error: err.message });
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return sendJson(res, 400, { error: 'Body must be a JSON object' });
+      }
+      const r = workerRegistry.recordHeartbeat(principal.passport, body, {
+        nowMs: Date.now(),
+        startedAtMs: SERVER_STARTED_AT
+      });
+      if (!r.ok) return sendJson(res, r.status || 400, { error: r.error });
+      return sendJson(res, 200, { ok: true, worker: r.worker });
+    }
+
+    if (req.method === 'GET' && pathname === '/workers/status') {
+      return sendJson(res, 200, await getWorkerStatus());
+    }
 
     // 7. Универсальный MCP-сервер (защищён AUTH_KEYS)
     if (pathname === '/mcp' || pathname.startsWith('/mcp/')) {

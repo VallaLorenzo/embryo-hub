@@ -15,7 +15,7 @@ const MAX_LIMIT = 200;
 const auth = require('./auth');
 const { validateHideUnhideWithStore } = require('./hide-validation');
 
-function createMcpHandler({ store, readBody, sendJson }) {
+function createMcpHandler({ store, readBody, sendJson, getWorkerStatus }) {
   const tools = [
     {
       name: 'hub_list_messages',
@@ -94,6 +94,14 @@ function createMcpHandler({ store, readBody, sendJson }) {
       inputSchema: {
         type: 'object',
         properties: { limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT } }
+      }
+    },
+    {
+      name: 'hub_get_worker_status',
+      description: 'Get worker registry status and task response states.',
+      inputSchema: {
+        type: 'object',
+        properties: {}
       }
     }
   ];
@@ -196,6 +204,10 @@ function createMcpHandler({ store, readBody, sendJson }) {
         const limit = clampLimit(args.limit);
         const list = await store.getCoordinatorDigests({ limit });
         return { count: list.length, digests: list };
+      }
+      case 'hub_get_worker_status': {
+        if (typeof getWorkerStatus !== 'function') throw new Error('worker status unavailable');
+        return await getWorkerStatus();
       }
       default:
         return undefined;
