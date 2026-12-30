@@ -3,6 +3,36 @@
 // so the real server.js can run without PostgreSQL. Test-only.
 const Module = require('module');
 const rows = [];
+const stateRows = [];
+const stateLogRows = [];
+
+function cloneJson(v) {
+  return v === null || v === undefined ? v : JSON.parse(JSON.stringify(v));
+}
+
+function cloneStateRow(r) {
+  return {
+    owner: r.owner,
+    namespace: r.namespace,
+    key: r.key,
+    value: cloneJson(r.value),
+    version: r.version,
+    ttl_seconds: r.ttl_seconds,
+    expires_at: r.expires_at ? new Date(r.expires_at) : null,
+    created_at: r.created_at ? new Date(r.created_at) : null,
+    updated_at: r.updated_at ? new Date(r.updated_at) : null,
+    deleted_at: r.deleted_at ? new Date(r.deleted_at) : null
+  };
+}
+
+function cloneLogRow(r) {
+  return {
+    ...r,
+    at: r.at ? new Date(r.at) : null,
+    old_value: cloneJson(r.old_value),
+    new_value: cloneJson(r.new_value)
+  };
+}
 
 function splitTopLevel(expr, op) {
   const parts = [];
@@ -103,6 +133,100 @@ function evalCondition(expr, row, params) {
 }
 
 function runQuery(q, p) {
+  const sql = String(q || '');
+
+  if (/pg_advisory_xact_lock/i.test(sql)) return { rows: [] };
+
+  if (/INSERT\s+INTO\s+hub_state_log/i.test(sql)) {
+    stateLogRows.push({
+      id: stateLogRows.length + 1,
+      owner: p[0],
+      namespace: p[1],
+      key: p[2],
+      version: Number(p[3]),
+      action: p[4],
+      actor: p[5],
+      at: new Date(p[6]),
+      old_value: p[7] === null || p[7] === undefined ? null : JSON.parse(p[7]),
+      new_value: p[8] === null || p[8] === undefined ? null : JSON.parse(p[8])
+    });
+    return { rows: [] };
+  }
+
+  if (/FROM\s+hub_state_log/i.test(sql)) {
+    const list = stateLogRows
+      .filter(r => r.owner === p[0] && r.namespace === p[1] && r.key === p[2])
+      .sort((a, b) => (a.version - b.version) || (a.id - b.id))
+      .map(cloneLogRow);
+    return { rows: list };
+  }
+
+  if (/INSERT\s+INTO\s+hub_state\b/i.test(sql)) {
+    const existing = stateRows.find(r => r.owner === p[0] && r.namespace === p[1] && r.key === p[2]);
+    if (existing) return { rows: [] };
+    const row = {
+      owner: p[0],
+      namespace: p[1],
+      key: p[2],
+      value: JSON.parse(p[3]),
+      version: Number(p[4]),
+      ttl_seconds: p[5] === null || p[5] === undefined ? null : Number(p[5]),
+      expires_at: p[6] === null || p[6] === undefined ? null : new Date(p[6]),
+      created_at: new Date(p[7]),
+      updated_at: new Date(p[8]),
+      deleted_at: null
+    };
+    stateRows.push(row);
+    return { rows: [cloneStateRow(row)] };
+  }
+
+  if (/UPDATE\s+hub_state\b/i.test(sql)) {
+    const row = stateRows.find(r => r.owner === p[0] && r.namespace === p[1] && r.key === p[2]);
+    if (!row) return { rows: [] };
+    if (/deleted_at\s*=\s*\$4/i.test(sql) && /version\s*=\s*\$5/i.test(sql) && /AND\s+version\s*=\s*\$6/i.test(sql)) {
+      if (row.deleted_at || Number(row.version) !== Number(p[5])) return { rows: [] };
+      row.deleted_at = new Date(p[3]);
+      row.version = Number(p[4]);
+      row.updated_at = new Date(p[3]);
+      return { rows: [cloneStateRow(row)] };
+    }
+    const isResurrect = /deleted_at\s+IS\s+NOT\s+NULL/i.test(sql);
+    const isLive = /AND\s+deleted_at\s+IS\s+NULL/i.test(sql);
+    if (Number(row.version) !== Number(p[8])) return { rows: [] };
+    if (isResurrect && !row.deleted_at) return { rows: [] };
+    if (isLive && row.deleted_at) return { rows: [] };
+    row.value = JSON.parse(p[3]);
+    row.version = Number(p[4]);
+    row.ttl_seconds = p[5] === null || p[5] === undefined ? null : Number(p[5]);
+    row.expires_at = p[6] === null || p[6] === undefined ? null : new Date(p[6]);
+    row.updated_at = new Date(p[7]);
+    row.deleted_at = null;
+    return { rows: [cloneStateRow(row)] };
+  }
+
+  if (/COUNT\(\*\)/i.test(sql) && /FROM\s+hub_state\b/i.test(sql)) {
+    const count = stateRows.filter(r => r.owner === p[0] && r.namespace === p[1] && !r.deleted_at).length;
+    return { rows: [{ count }] };
+  }
+
+  if (/FROM\s+hub_state\b/i.test(sql)) {
+    if (/namespace\s*=\s*ANY\(\$2\)/i.test(sql)) {
+      const owner = p[0];
+      const namespaces = p[1];
+      const list = stateRows
+        .filter(r => r.owner === owner && namespaces.includes(r.namespace) && !r.deleted_at)
+        .sort((a, b) => (a.namespace < b.namespace ? -1 : a.namespace > b.namespace ? 1 : 0) ||
+          (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+        .map(cloneStateRow);
+      return { rows: list };
+    }
+    if (/key\s*=\s*\$3/i.test(sql)) {
+      const row = stateRows.find(r => r.owner === p[0] && r.namespace === p[1] && r.key === p[2]);
+      return { rows: row ? [cloneStateRow(row)] : [] };
+    }
+    return { rows: [] };
+  }
+
   if (/INSERT INTO messages/.test(q)) {
     rows.push({ id: p[0], parent_id: p[1], topic: p[2], round: p[3], from_agent: p[4], to_agent: p[5],
       kind: p[6], status: p[7], text: p[8], meta: p[9] ? JSON.parse(p[9]) : null, created_at: new Date() });
@@ -134,10 +258,22 @@ class Pool {
     return {
       query: async (q, p) => {
         const stmt = String(q).trim().toUpperCase();
-        if (stmt === 'BEGIN') { snapshot = rows.map(r => ({ ...r })); return { rows: [] }; }
+        if (stmt === 'BEGIN') {
+          snapshot = {
+            messages: rows.map(r => ({ ...r })),
+            state: stateRows.map(cloneStateRow),
+            log: stateLogRows.map(cloneLogRow)
+          };
+          return { rows: [] };
+        }
         if (stmt === 'COMMIT') { snapshot = null; return { rows: [] }; }
         if (stmt === 'ROLLBACK') {
-          if (snapshot) { rows.length = 0; for (const r of snapshot) rows.push(r); snapshot = null; }
+          if (snapshot) {
+            rows.length = 0; for (const r of snapshot.messages) rows.push(r);
+            stateRows.length = 0; for (const r of snapshot.state) stateRows.push(r);
+            stateLogRows.length = 0; for (const r of snapshot.log) stateLogRows.push(r);
+            snapshot = null;
+          }
           return { rows: [] };
         }
         return runQuery(q, p);
@@ -151,3 +287,11 @@ Module._load = function (request, ...rest) {
   if (request === 'pg') return { Pool };
   return origLoad.call(this, request, ...rest);
 };
+
+module.exports = { reset, stateRows, stateLogRows };
+
+function reset() {
+  rows.length = 0;
+  stateRows.length = 0;
+  stateLogRows.length = 0;
+}
