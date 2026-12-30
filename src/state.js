@@ -219,7 +219,9 @@ function validateValueForNamespace(ns, value) {
 }
 
 function serializeValue(value) {
-  if (value === undefined) throw makeError('invalid', 'Invalid value: JSON value required');
+  if (value === undefined || value === null || value === '') {
+    throw makeError('invalid', 'Invalid value: JSON value required');
+  }
   let json;
   try {
     json = JSON.stringify(value);

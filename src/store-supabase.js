@@ -1,12 +1,12 @@
 const { Pool } = require('pg');
 const { computeThreadStatus } = require('./thread-status.js');
 
-// Use DATABASE_URL from environment variables (for Render deployment)
-// Falls back to individual env vars for local development
 const connectionString = process.env.DATABASE_URL;
 
 let poolConfig;
 
+// Use DATABASE_URL from environment variables (for Render deployment)
+// Falls back to individual env vars for local development
 if (connectionString) {
   // Parse connection string to remove sslmode if present, we'll handle SSL explicitly
   let parsedConnectionString = connectionString;
@@ -16,7 +16,7 @@ if (connectionString) {
     // Clean up any trailing ? or &
     parsedConnectionString = parsedConnectionString.replace(/[?&]$/, '');
   }
-  
+
   poolConfig = {
     connectionString: parsedConnectionString,
     ssl: { rejectUnauthorized: false }, // Required for Supabase self-signed cert
@@ -700,15 +700,13 @@ async function deleteStateRecord({ owner, namespace, key, expectedVersion, actor
       const current = await fetchStateRow(client, owner, namespace, key);
       throw stateConflict(current ? Number(current.version) : 0);
     }
-    const row = updated.rows[0];
-
     const oldValueJson = JSON.stringify(existing.value);
     await client.query(STATE_LOG_INSERT_SQL, [
       owner, namespace, key, newVersion, 'delete', actor, nowIso, oldValueJson, null
     ]);
 
     await client.query('COMMIT');
-    return normalizeStateRow(row);
+    return normalizeStateRow(updated.rows[0]);
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch (_) { /* ignore rollback failure */ }
     throw err;
