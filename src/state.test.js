@@ -397,25 +397,85 @@ test('secret-like strings at any depth are rejected without leaking into errors'
   assert.strictEqual(safe.version, 1);
 });
 
-test('delete tombstones record; recreate with expected_version=0 continues version and logs all actions', async () => {
-  const created = await state.setState(store, alice, {
-    scope: 'personal',
-    namespace: 'vars',
+test('delete tombstones record; recreate with expected_version=0 continues version and logs all actions (global/settings)', async () => {
+  const created = await state.setState(store, writer, {
+    scope: 'global',
+    namespace: 'settings',
     key: 'lifecycle',
     value: { n: 1 },
     expected_version: 0
   });
   assert.strictEqual(created.version, 1);
 
-  const updated = await state.setState(store, alice, {
-    scope: 'personal',
-    namespace: 'vars',
+  const updated = await state.setState(store, writer, {
+    scope: 'global',
+    namespace: 'settings',
     key: 'lifecycle',
     value: { n: 2 },
     expected_version: 1
   });
   assert.strictEqual(updated.version, 2);
 
+  const deleted = await state.deleteState(store, writer, {
+    scope: 'global',
+    namespace: 'settings',
+    key: 'lifecycle',
+    expected_version: 2
+  });
+  assert.strictEqual(deleted.version, 3);
+  assert.strictEqual(deleted.deleted, true);
+
+  const afterDelete = await state.getState(store, writer, {
+    scope: 'global',
+    namespace: 'settings',
+    key: 'lifecycle'
+  });
+  assert.deepStrictEqual(afterDelete.items, []);
+  assert.deepStrictEqual(afterDelete.missing, ['lifecycle']);
+
+  const recreated = await state.setState(store, writer, {
+    scope: 'global',
+    namespace: 'settings',
+    key: 'lifecycle',
+    value: { n: 3 },
+    expected_version: 0
+  });
+  assert.strictEqual(recreated.version, 4);
+
+  const log = await store.listStateLog({
+    owner: '',
+    namespace: 'global/settings',
+    key: 'lifecycle'
+  });
+  assert.deepStrictEqual(log.map(e => [e.version, e.action, e.actor]), [
+    [1, 'set', 'writer'],
+    [2, 'set', 'writer'],
+    [3, 'delete', 'writer'],
+    [4, 'set', 'writer']
+  ]);
+  assert.strictEqual(log[0].old_value, null);
+  assert.deepStrictEqual(log[0].new_value, { n: 1 });
+  assert.strictEqual(log[2].new_value, null);
+  assert.deepStrictEqual(log[2].old_value, { n: 2 });
+  assert.deepStrictEqual(log[3].old_value, { n: 2 });
+  assert.deepStrictEqual(log[3].new_value, { n: 3 });
+});
+
+test('personal lifecycle and global/status: tombstone and recreate work without hub_state_log entries', async () => {
+  await state.setState(store, alice, {
+    scope: 'personal',
+    namespace: 'vars',
+    key: 'lifecycle',
+    value: { n: 1 },
+    expected_version: 0
+  });
+  await state.setState(store, alice, {
+    scope: 'personal',
+    namespace: 'vars',
+    key: 'lifecycle',
+    value: { n: 2 },
+    expected_version: 1
+  });
   const deleted = await state.deleteState(store, alice, {
     scope: 'personal',
     namespace: 'vars',
@@ -424,14 +484,6 @@ test('delete tombstones record; recreate with expected_version=0 continues versi
   });
   assert.strictEqual(deleted.version, 3);
   assert.strictEqual(deleted.deleted, true);
-
-  const afterDelete = await state.getState(store, alice, {
-    scope: 'personal',
-    namespace: 'vars',
-    key: 'lifecycle'
-  });
-  assert.deepStrictEqual(afterDelete.items, []);
-  assert.deepStrictEqual(afterDelete.missing, ['lifecycle']);
 
   const recreated = await state.setState(store, alice, {
     scope: 'personal',
@@ -442,23 +494,165 @@ test('delete tombstones record; recreate with expected_version=0 continues versi
   });
   assert.strictEqual(recreated.version, 4);
 
-  const log = await store.listStateLog({
-    owner: 'alice',
-    namespace: 'personal/vars',
-    key: 'lifecycle'
+  await state.deleteState(store, alice, {
+    scope: 'personal',
+    namespace: 'vars',
+    key: 'lifecycle',
+    expected_version: 4
   });
+
+  await state.setState(store, alice, {
+    scope: 'personal',
+    namespace: 'signals',
+    key: 'ping',
+    value: 'pong',
+    expected_version: 0
+  });
+  await state.deleteState(store, alice, {
+    scope: 'personal',
+    namespace: 'signals',
+    key: 'ping',
+    expected_version: 1
+  });
+
+  await state.setState(store, alice, {
+    scope: 'global',
+    namespace: 'status',
+    key: 'alice',
+    value: { level: 'green' },
+    ttl_seconds: 60
+  });
+  await state.deleteState(store, alice, {
+    scope: 'global',
+    namespace: 'status',
+    key: 'alice'
+  });
+
+  assert.deepStrictEqual(await store.listStateLog({ owner: 'alice', namespace: 'personal/vars', key: 'lifecycle' }), []);
+  assert.deepStrictEqual(await store.listStateLog({ owner: 'alice', namespace: 'personal/signals', key: 'ping' }), []);
+  assert.deepStrictEqual(await store.listStateLog({ owner: '', namespace: 'global/status', key: 'alice' }), []);
+  assert.strictEqual(stub.stateLogRows.length, 0);
+});
+
+test('global/flags set and delete are written to hub_state_log', async () => {
+  await state.setState(store, admin, {
+    scope: 'global',
+    namespace: 'flags',
+    key: 'beta',
+    value: true,
+    expected_version: 0
+  });
+  await state.setState(store, admin, {
+    scope: 'global',
+    namespace: 'flags',
+    key: 'beta',
+    value: false,
+    expected_version: 1
+  });
+  await state.deleteState(store, admin, {
+    scope: 'global',
+    namespace: 'flags',
+    key: 'beta',
+    expected_version: 2
+  });
+
+  const log = await store.listStateLog({ owner: '', namespace: 'global/flags', key: 'beta' });
   assert.deepStrictEqual(log.map(e => [e.version, e.action, e.actor]), [
-    [1, 'set', 'alice'],
-    [2, 'set', 'alice'],
-    [3, 'delete', 'alice'],
-    [4, 'set', 'alice']
+    [1, 'set', 'root'],
+    [2, 'set', 'root'],
+    [3, 'delete', 'root']
   ]);
   assert.strictEqual(log[0].old_value, null);
-  assert.deepStrictEqual(log[0].new_value, { n: 1 });
+  assert.strictEqual(log[0].new_value, true);
+  assert.strictEqual(log[1].old_value, true);
+  assert.strictEqual(log[1].new_value, false);
+  assert.strictEqual(log[2].old_value, false);
   assert.strictEqual(log[2].new_value, null);
-  assert.deepStrictEqual(log[2].old_value, { n: 2 });
-  assert.deepStrictEqual(log[3].old_value, { n: 2 });
-  assert.deepStrictEqual(log[3].new_value, { n: 3 });
+});
+
+test('U+0000 in value strings or field names at any depth is rejected as invalid', async () => {
+  const samples = [
+    'plain\u0000string',
+    { note: 'a\u0000b' },
+    { nested: { deep: ['ok', 'x\u0000y'] } },
+    { ['bad\u0000key']: 1 },
+    { nested: [{ ['bad\u0000key']: { b: 'ok' } }] }
+  ];
+
+  for (const value of samples) {
+    const err = await rejectsCode(() => state.setState(store, writer, {
+      scope: 'global',
+      namespace: 'settings',
+      key: 'nul',
+      value,
+      expected_version: 0
+    }), 'invalid');
+    assert.ok(!err.message.includes('\u0000'));
+  }
+
+  await rejectsCode(() => state.setState(store, alice, {
+    scope: 'global',
+    namespace: 'status',
+    key: 'alice',
+    value: { level: 'green', note: 'bad\u0000' },
+    ttl_seconds: 60
+  }), 'invalid');
+
+  await rejectsCode(() => state.setState(store, alice, {
+    scope: 'personal',
+    namespace: 'vars',
+    key: 'nul',
+    value: { text: '\u0000' },
+    expected_version: 0
+  }), 'invalid');
+
+  await rejectsCode(() => state.setState(store, alice, {
+    scope: 'personal',
+    namespace: 'signals',
+    key: 'nul',
+    value: ['ok', { ['x\u0000']: 1 }],
+    expected_version: 0
+  }), 'invalid');
+
+  assert.deepStrictEqual(stub.stateRows, []);
+  assert.deepStrictEqual(stub.stateLogRows, []);
+});
+
+test('personal state still accepts null, empty string and nested null/empty values', async () => {
+  const nullValue = await state.setState(store, alice, {
+    scope: 'personal',
+    namespace: 'vars',
+    key: 'null-val',
+    value: null,
+    expected_version: 0
+  });
+  assert.strictEqual(nullValue.version, 1);
+  assert.strictEqual(nullValue.value, null);
+
+  const emptyValue = await state.setState(store, alice, {
+    scope: 'personal',
+    namespace: 'vars',
+    key: 'empty-val',
+    value: '',
+    expected_version: 0
+  });
+  assert.strictEqual(emptyValue.version, 1);
+  assert.strictEqual(emptyValue.value, '');
+
+  const mixed = await state.setState(store, alice, {
+    scope: 'personal',
+    namespace: 'signals',
+    key: 'mixed',
+    value: { n: null, s: '', list: [null, ''] },
+    expected_version: 0
+  });
+  assert.deepStrictEqual(mixed.value, { n: null, s: '', list: [null, ''] });
+
+  const read = await state.getState(store, alice, { scope: 'personal', namespace: 'vars' });
+  assert.deepStrictEqual(read.items.map(i => [i.key, i.value]), [
+    ['empty-val', ''],
+    ['null-val', null]
+  ]);
 });
 
 test('getState missing, stable order and default visibility (global + own personal)', async () => {

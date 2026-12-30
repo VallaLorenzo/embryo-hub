@@ -8,9 +8,19 @@ const MAX_RESPONSE_BYTES = 32768;
 const TTL_MIN = 60;
 const TTL_MAX = 2592000;
 
+// Реестр namespace — единственный источник правды о разделах state.
+// log: true — изменения (set и delete) пишутся в журнал hub_state_log.
+const NAMESPACE_REGISTRY = Object.freeze({
+  'global/status': Object.freeze({ scope: 'global', section: 'status', log: false }),
+  'global/settings': Object.freeze({ scope: 'global', section: 'settings', log: true }),
+  'global/flags': Object.freeze({ scope: 'global', section: 'flags', log: true }),
+  'personal/vars': Object.freeze({ scope: 'personal', section: 'vars', log: false }),
+  'personal/signals': Object.freeze({ scope: 'personal', section: 'signals', log: false })
+});
+
 const SCOPES = Object.freeze({
-  global: ['status', 'settings', 'flags'],
-  personal: ['vars', 'signals']
+  global: Object.freeze(Object.values(NAMESPACE_REGISTRY).filter(ns => ns.scope === 'global').map(ns => ns.section)),
+  personal: Object.freeze(Object.values(NAMESPACE_REGISTRY).filter(ns => ns.scope === 'personal').map(ns => ns.section))
 });
 
 const STATUS_LEVELS = ['green', 'yellow', 'red', 'gray'];
@@ -122,10 +132,14 @@ function parseScopeNamespace(scopeRaw, namespaceRaw) {
     }
   }
 
+  const canonical = scope && section ? `${scope}/${section}` : null;
+  const entry = canonical ? NAMESPACE_REGISTRY[canonical] : null;
+
   return {
     scope,
     section,
-    canonical: scope && section ? `${scope}/${section}` : null
+    canonical,
+    log: !!(entry && entry.log)
   };
 }
 
@@ -190,6 +204,26 @@ function containsSecret(value, seen = new Set()) {
   return false;
 }
 
+// U+0000 недопустим в JSONB-строках PostgreSQL: ищем его в строках и именах полей
+// value на любой глубине. null и пустая строка допустимы.
+function containsNul(value, seen = new Set()) {
+  if (typeof value === 'string') return value.includes('\u0000');
+  if (!value || typeof value !== 'object') return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (containsNul(item, seen)) return true;
+    }
+    return false;
+  }
+  for (const key of Object.keys(value)) {
+    if (key.includes('\u0000')) return true;
+    if (containsNul(value[key], seen)) return true;
+  }
+  return false;
+}
+
 function validateValueForNamespace(ns, value) {
   if (ns.scope === 'global' && ns.section === 'status') {
     if (!isPlainObject(value)) {
@@ -220,6 +254,7 @@ function validateValueForNamespace(ns, value) {
 
 function serializeValue(value) {
   if (value === undefined) throw makeError('invalid', 'Invalid value: JSON value required');
+  if (containsNul(value)) throw makeError('invalid', 'Invalid value: U+0000 is not allowed');
   let json;
   try {
     json = JSON.stringify(value);
@@ -473,7 +508,8 @@ async function setState(store, principal, args = {}) {
       ttlSeconds,
       expiresAt,
       actor: principal.passport,
-      now: nowIso
+      now: nowIso,
+      log: ns.log
     });
   } catch (err) {
     throw normalizeStoreError(err);
@@ -505,7 +541,8 @@ async function deleteState(store, principal, args = {}) {
       key,
       expectedVersion,
       actor: principal.passport,
-      now: nowIso
+      now: nowIso,
+      log: ns.log
     });
   } catch (err) {
     throw normalizeStoreError(err);

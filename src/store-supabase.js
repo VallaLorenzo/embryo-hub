@@ -28,7 +28,7 @@ if (connectionString) {
   poolConfig = {
     host: process.env.DB_HOST || 'aws-0-eu-west-1.pooler.supabase.com',
     port: parseInt(process.env.DB_PORT || '5432'),
-    user: process.env.DB_USER,
+    user: process.env.DB_USER || 'postgres.bbybbyfrblpallppbqqn',
     password: process.env.DB_PASSWORD,
     database: process.env.DB_NAME || 'postgres',
     ssl: { rejectUnauthorized: false },
@@ -599,7 +599,7 @@ async function listState({ owner, namespaces }) {
   return result.rows.map(normalizeStateRow);
 }
 
-async function putState({ owner, namespace, key, value, expectedVersion, ttlSeconds, expiresAt, actor, now }) {
+async function putState({ owner, namespace, key, value, expectedVersion, ttlSeconds, expiresAt, actor, now, log }) {
   await ensureSchema();
   const valueJson = JSON.stringify(value);
   const nowIso = toIso(now);
@@ -659,10 +659,12 @@ async function putState({ owner, namespace, key, value, expectedVersion, ttlSeco
       row = inserted.rows[0];
     }
 
-    const oldValueJson = existing ? JSON.stringify(existing.value) : null;
-    await client.query(STATE_LOG_INSERT_SQL, [
-      owner, namespace, key, Number(row.version), 'set', actor, nowIso, oldValueJson, valueJson
-    ]);
+    if (log === true) {
+      const oldValueJson = existing ? JSON.stringify(existing.value) : null;
+      await client.query(STATE_LOG_INSERT_SQL, [
+        owner, namespace, key, Number(row.version), 'set', actor, nowIso, oldValueJson, valueJson
+      ]);
+    }
 
     await client.query('COMMIT');
     return normalizeStateRow(row);
@@ -674,7 +676,7 @@ async function putState({ owner, namespace, key, value, expectedVersion, ttlSeco
   }
 }
 
-async function deleteStateRecord({ owner, namespace, key, expectedVersion, actor, now }) {
+async function deleteStateRecord({ owner, namespace, key, expectedVersion, actor, now, log }) {
   await ensureSchema();
   const nowIso = toIso(now);
   const expected = expectedVersion === undefined ? null : expectedVersion;
@@ -702,10 +704,12 @@ async function deleteStateRecord({ owner, namespace, key, expectedVersion, actor
     }
     const row = updated.rows[0];
 
-    const oldValueJson = JSON.stringify(existing.value);
-    await client.query(STATE_LOG_INSERT_SQL, [
-      owner, namespace, key, newVersion, 'delete', actor, nowIso, oldValueJson, null
-    ]);
+    if (log === true) {
+      const oldValueJson = JSON.stringify(existing.value);
+      await client.query(STATE_LOG_INSERT_SQL, [
+        owner, namespace, key, newVersion, 'delete', actor, nowIso, oldValueJson, null
+      ]);
+    }
 
     await client.query('COMMIT');
     return normalizeStateRow(row);
