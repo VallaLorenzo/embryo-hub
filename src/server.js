@@ -889,6 +889,10 @@ const server = http.createServer(async (req, res) => {
       }
       const round = searchParams.get('round');
       if (round) filters.round = round;
+      // Необязательный since (ISO-8601): только сообщения новее, условие в SQL.
+      // Пустой ?since= — как без since; неверная дата — 400 (ошибка filterMessages).
+      const since = searchParams.get('since');
+      if (since) filters.since = since;
       const list = await store.filterMessages(filters);
       return sendJson(res, 200, { count: list.length, messages: list });
     }

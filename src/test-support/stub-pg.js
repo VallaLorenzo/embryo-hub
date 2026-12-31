@@ -120,6 +120,17 @@ function evalCondition(expr, row, params) {
     return Array.isArray(arr) && !arr.includes(row.kind);
   }
 
+  // col = $n — generic equality for filterMessages dynamic WHERE builder
+  // (topic, from_agent, to_agent, kind, status, parent_id, round).
+  const mEq = e.match(/^([a-z_]+)\s*=\s*\$(\d+)$/);
+  if (mEq) {
+    const col = mEq[1];
+    const raw = params[Number(mEq[2]) - 1];
+    if (col === 'round') return Number(row[col]) === Number(raw);
+    if (col === 'created_at') return row.created_at.getTime() === new Date(raw).getTime();
+    return row[col] === raw;
+  }
+
   // 1=1 — no-op condition from filterMessages dynamic WHERE builder
   if (e === '1=1') return true;
 
@@ -235,11 +246,15 @@ function runQuery(q, p) {
   if (/WHERE id = \$1/.test(q)) return { rows: rows.filter(r => r.id === p[0]) };
   if (/FROM messages/.test(q)) {
     const s = String(q || '').trim();
-    // Only evaluate WHERE for getInbox-style queries (start with grouped to_agent condition).
-    // All other message queries (filterMessages, etc.) return all rows as before.
+    // getInbox-style queries start with the grouped to_agent condition.
     const whereMatch = s.match(/^SELECT \* FROM messages WHERE \(to_agent = \$1 OR to_agent = \$2\)(.*) ORDER BY created_at ASC$/);
-    if (!whereMatch) return { rows: rows.slice() };
-    const whereClause = '(to_agent = $1 OR to_agent = $2)' + whereMatch[1];
+    // filterMessages dynamic WHERE builder: `WHERE 1=1` plus optional AND conditions
+    // (topic, from_agent, to_agent, kind, status, parent_id, round, created_at > since).
+    const filterMatch = s.match(/^SELECT \* FROM messages WHERE 1=1(.*) ORDER BY created_at ASC$/);
+    let whereClause = null;
+    if (whereMatch) whereClause = '(to_agent = $1 OR to_agent = $2)' + whereMatch[1];
+    else if (filterMatch) whereClause = '1=1' + filterMatch[1];
+    if (!whereClause) return { rows: rows.slice() };
     return {
       rows: rows
         .filter(r => evalCondition(whereClause, r, p))
