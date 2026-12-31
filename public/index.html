@@ -149,6 +149,7 @@
     .filter-bar { margin-bottom: 1rem; display: flex; gap: 0.5rem; flex-wrap: wrap; }
     .filter-bar select { padding: 0.3rem 0.6rem; border: 1px solid #ddd; border-radius: 4px; }
     .auth-status { font-size: 0.75rem; padding: 0.2rem 0.5rem; border-radius: 3px; }
+    .controls a.nav-link { color: #fff; font-size: 0.85rem; text-decoration: underline; padding: 0.2rem 0.3rem; }
     .auth-status.ok { background: #e8f5e9; color: #2e7d32; }
     .auth-status.missing { background: #fff3e0; color: #e65100; }
     .auth-overlay {
@@ -260,6 +261,7 @@
         <option value="">Все топики</option>
       </select>
       <button class="primary" id="refreshBtn">🔄 Обновить</button>
+      <a class="nav-link" href="/chat.html" title="Общий чат участников">💬 Чат</a>
       <span id="authStatus" class="auth-status"></span>
     </div>
   </header>
