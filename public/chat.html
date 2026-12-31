@@ -39,6 +39,8 @@
     .empty-state { color: #777; padding: 1rem; text-align: center; }
     .chat-msg { background: #fff; border: 1px solid #e0e0e0; border-radius: 6px; padding: 0.5rem 0.65rem; margin-bottom: 0.6rem; }
     .chat-msg.hidden-branch .msg-text { opacity: 0.6; }
+    .chat-msg.highlight { border-color: #ffb300; box-shadow: 0 0 0 2px #ffe082; }
+    .quote { background: #f5f5f5; border-left: 3px solid #90a4ae; padding: 0.35rem 0.55rem; margin: 0.4rem 0; font-size: 0.8rem; color: #555; white-space: pre-wrap; overflow-wrap: anywhere; }
     .msg-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; font-size: 0.78rem; margin-bottom: 0.25rem; }
     .msg-author { font-weight: 600; color: #1565c0; }
     .msg-time { color: #777; }
@@ -110,6 +112,7 @@
     <section class="chat-area">
       <div id="newChatPanel" class="panel" style="display: none;">
         <h3 id="newChatHeading">Новый чат</h3>
+        <div id="newChatQuote" class="quote" style="display: none;"></div>
         <label for="newChatTitle">Название чата (может быть на русском)</label>
         <input type="text" id="newChatTitle" placeholder="Например: Обсуждение плана">
         <label for="newChatSlug">Тема: chat-&lt;slug&gt;</label>
@@ -161,9 +164,13 @@
     let selfPassport = '';
     let userHasWriteScope = false;
     let seenMap = {};
-    let composeMentions = new Set();
+    let baselineIso = '';
+    let drafts = {}; // черновик на каждый topic
+    let mentionsByTopic = {}; // выбранные адресаты на каждый topic
     let newChatMentions = new Set();
-    let newChatState = null; // null | { forkedFrom: null|string, slugTouched: bool }
+    let newChatState = null; // null | { forkedFrom: null|string, forkedTopic: string, slugTouched: bool }
+    let pendingTopic = '';
+    let highlightMessageId = '';
     let lastFeedTopic = null;
     let refreshTimer = null;
 
@@ -245,6 +252,22 @@
       try { localStorage.setItem(seenStorageKey(), JSON.stringify(seenMap)); } catch { /* ignore */ }
     }
 
+    // Базовая отметка первого посещения: всё, что новее неё, в неоткрытом чате — новое
+    function baselineStorageKey() {
+      return SEEN_KEY_PREFIX + '-baseline:' + (selfPassport || 'anon');
+    }
+
+    function loadBaseline() {
+      try {
+        let v = localStorage.getItem(baselineStorageKey());
+        if (!v || !Number.isFinite(new Date(v).getTime())) {
+          v = new Date().toISOString();
+          localStorage.setItem(baselineStorageKey(), v);
+        }
+        return v;
+      } catch { return new Date().toISOString(); }
+    }
+
     function canWrite() {
       return !!apiKey && userHasWriteScope;
     }
@@ -262,6 +285,7 @@
         if (data.passport && data.passport !== selfPassport) {
           selfPassport = data.passport;
           seenMap = loadSeen();
+          baselineIso = loadBaseline();
         }
         renderAll();
       } catch {
@@ -279,7 +303,18 @@
         if (!res.ok) return;
         const data = await res.json();
         allMessages = Array.isArray(data.messages) ? data.messages : [];
+        if (pendingTopic) {
+          const t = pendingTopic;
+          pendingTopic = '';
+          selectedTopic = t;
+          restoreDraftFor(t);
+        }
         renderAll();
+        // Автообновление при видимой странице двигает отметку открытого чата
+        if (selectedTopic && !document.hidden) {
+          markSeenSelected();
+          renderChatList();
+        }
       } catch (err) {
         console.error('Ошибка загрузки:', err);
       }
@@ -310,7 +345,7 @@
       }
       ul.innerHTML = chats.map(c => {
         const title = c.title || c.topic;
-        const unread = c.topic === selectedTopic ? 0 : Chat.unreadCount(allMessages, c.topic, seenMap[c.topic] || '', selfPassport);
+        const unread = c.topic === selectedTopic ? 0 : Chat.unreadCount(allMessages, c.topic, seenMap[c.topic] || '', selfPassport, baselineIso);
         return '<li data-topic="' + escapeHtml(c.topic) + '" class="chat-item' + (c.topic === selectedTopic ? ' selected' : '') + '">'
           + '<div class="chat-item-title">' + escapeHtml(title) + '</div>'
           + '<div class="chat-item-meta">' + escapeHtml(c.topic) + ' · ' + escapeHtml(formatTime(c.last_at)) + '</div>'
@@ -356,6 +391,19 @@
       if (topicChanged || wasAtBottom) feed.scrollTop = feed.scrollHeight;
       else feed.scrollTop = prevScrollTop;
       lastFeedTopic = selectedTopic;
+      applyHighlight();
+    }
+
+    // Подсветка сообщения forked_from, если пришли по ссылке ?topic=...&msg=...
+    function applyHighlight() {
+      if (!highlightMessageId) return;
+      const el = document.querySelector('#chatFeed .chat-msg[data-id="' + (window.CSS && CSS.escape ? CSS.escape(highlightMessageId) : highlightMessageId.replace(/"/g, '')) + '"]');
+      if (!el) return;
+      el.classList.add('highlight');
+      if (typeof el.scrollIntoView === 'function') {
+        try { el.scrollIntoView({ block: 'center' }); } catch { /* ignore */ }
+      }
+      highlightMessageId = '';
     }
 
     function renderMessage(m, hidden) {
@@ -372,7 +420,13 @@
       if (meta.title) parts.push('<div class="msg-title">' + escapeHtml(meta.title) + '</div>');
       parts.push('<div class="msg-text">' + escapeHtml(m.text || '') + '</div>');
       if (meta.forked_from) {
-        parts.push('<div class="msg-note">Ответвлено от <span class="source-id">' + escapeHtml(meta.forked_from) + '</span> · <a href="/index.html">показать в дереве веток</a></div>');
+        const srcMsg = allMessages.find(x => x && x.id === meta.forked_from);
+        const srcTopic = (srcMsg && srcMsg.topic) ? srcMsg.topic : (meta.forked_topic || '');
+        const srcHref = '/chat.html?' + (srcTopic ? 'topic=' + encodeURIComponent(srcTopic) + '&' : '')
+          + 'msg=' + encodeURIComponent(meta.forked_from);
+        parts.push('<div class="msg-note">Ответвлено от <span class="source-id">' + escapeHtml(meta.forked_from) + '</span>'
+          + ' · <a class="source-link" href="' + escapeHtml(srcHref) + '">открыть исходный чат и сообщение</a>'
+          + ' · <a href="/index.html">дерево веток</a></div>');
       }
       if (mentions.length) {
         const waiting = Chat.unansweredMentions(allMessages, selectedTopic, m);
@@ -387,9 +441,15 @@
       return parts.join('');
     }
 
+    function currentMentions(topic) {
+      if (!topic) return new Set();
+      if (!mentionsByTopic[topic]) mentionsByTopic[topic] = new Set();
+      return mentionsByTopic[topic];
+    }
+
     function renderMentionChoosers() {
       const people = Chat.knownParticipants(allMessages, selfPassport);
-      renderChooser(document.getElementById('composeMentions'), people, composeMentions, 'compose');
+      renderChooser(document.getElementById('composeMentions'), people, currentMentions(selectedTopic), 'compose');
       renderChooser(document.getElementById('newChatMentions'), people, newChatMentions, 'newchat');
     }
 
@@ -433,8 +493,21 @@
     }
 
     // ---- Выбор чата и отметка прочитанного ----
+    // Черновик и выбранные адресаты хранятся отдельно для каждого topic,
+    // чтобы текст одного чата нельзя было отправить в другой.
+    function saveCurrentDraft() {
+      if (!selectedTopic) return;
+      drafts[selectedTopic] = document.getElementById('composeText').value;
+    }
+
+    function restoreDraftFor(topic) {
+      document.getElementById('composeText').value = topic ? (drafts[topic] || '') : '';
+    }
+
     function selectChat(topic) {
+      if (selectedTopic && selectedTopic !== topic) saveCurrentDraft();
       selectedTopic = topic;
+      restoreDraftFor(topic);
       const lastAt = Chat.lastMessageAt(allMessages, topic);
       if (lastAt) {
         seenMap[topic] = lastAt;
@@ -484,15 +557,20 @@
       const btn = document.getElementById('sendBtn');
       btn.disabled = true;
       try {
+        const topic = selectedTopic;
+        // Чат — одна ветка: первое сообщение — корень, остальные — с parent_id = корень
+        const rootId = Chat.chatRootId(allMessages, topic);
         const payload = Chat.buildMessagePayload({
           text,
-          topic: selectedTopic,
-          mentions: Array.from(composeMentions)
+          topic,
+          parentId: rootId,
+          mentions: Array.from(currentMentions(topic))
         });
         const saved = await postMessage(payload);
         allMessages.push(saved && saved.id ? saved : Object.assign({ id: 'local-' + Date.now(), from: selfPassport || 'me', created_at: new Date().toISOString() }, payload));
         textEl.value = '';
-        composeMentions = new Set();
+        drafts[topic] = '';
+        mentionsByTopic[topic] = new Set();
         markSeenSelected();
         renderAll();
       } catch (err) {
@@ -511,6 +589,7 @@
       const slugEl = document.getElementById('newChatSlug');
       const textEl = document.getElementById('newChatText');
       const heading = document.getElementById('newChatHeading');
+      const quoteEl = document.getElementById('newChatQuote');
       document.getElementById('newChatError').textContent = '';
       newChatMentions = new Set();
       if (forkedFrom) {
@@ -518,12 +597,19 @@
         const srcTitle = selectedTopic ? (Chat.titleOfTopic(allMessages, selectedTopic) || selectedTopic) : '';
         heading.textContent = 'Ответвить сообщение ' + forkedFrom;
         titleEl.value = (srcTitle ? srcTitle + ' — ветка' : 'Ветка ' + forkedFrom);
-        textEl.value = src && src.text ? src.text : '';
+        // Чужой текст не подставляем в поле: показываем цитатой рядом, поле пустое
+        textEl.value = '';
+        quoteEl.textContent = src
+          ? ('Цитата · ' + (src.from || '?') + ' · ' + formatTime(src.created_at) + '\n' + (src.text || ''))
+          : ('Исходное сообщение ' + forkedFrom);
+        quoteEl.style.display = 'block';
       } else {
         heading.textContent = 'Новый чат';
         titleEl.value = '';
         slugEl.value = '';
         textEl.value = '';
+        quoteEl.textContent = '';
+        quoteEl.style.display = 'none';
       }
       const base = Chat.slugify(titleEl.value) || 'chat';
       slugEl.value = Chat.uniqueSlug(base, Array.from(existingChatTopics()));
@@ -538,6 +624,7 @@
     function closeNewChat() {
       newChatState = null;
       document.getElementById('newChatPanel').style.display = 'none';
+      document.getElementById('newChatQuote').style.display = 'none';
     }
 
     function updateNewChatSlugHint() {
@@ -589,7 +676,8 @@
           topic,
           title,
           mentions: Array.from(newChatMentions),
-          forkedFrom: forkedFrom || null
+          forkedFrom: forkedFrom || null,
+          parentId: null
         });
         const saved = await postMessage(payload);
         allMessages.push(saved && saved.id ? saved : Object.assign({ id: 'local-' + Date.now(), from: selfPassport || 'me', created_at: new Date().toISOString() }, payload));
@@ -607,6 +695,8 @@
       showHidden = !!e.target.checked;
       renderAll();
     });
+
+    document.getElementById('composeText').addEventListener('input', saveCurrentDraft);
 
     document.getElementById('newChatBtn').addEventListener('click', () => { openNewChat(null); });
     document.getElementById('newChatCancel').addEventListener('click', closeNewChat);
@@ -663,6 +753,12 @@
     const legacyKey = readApiKeyFromHash();
     if (!apiKey && legacyKey) apiKey = legacyKey;
     seenMap = loadSeen();
+    baselineIso = loadBaseline();
+    try {
+      const qs = new URLSearchParams(window.location.search);
+      pendingTopic = qs.get('topic') || '';
+      highlightMessageId = qs.get('msg') || '';
+    } catch { /* ignore */ }
     updateAuthUI();
     if (apiKey) fetchWhoami();
     fetchMessages();

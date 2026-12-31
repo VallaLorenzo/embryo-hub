@@ -115,6 +115,54 @@ test('chat-logic: unreadCount и lastMessageAt — по видимым сооб�
   assert.strictEqual(Chat.unreadCount(list, 'chat-none', '2026-12-31T00:00:00.000Z', 'deepseek'), 0);
 });
 
+test('chat-logic: unreadCount без отметки чата сравнивает с базовой отметкой первого посещения', () => {
+  const list = [
+    msg({ id: 'n0', from: 'claude', created_at: '2026-12-31T01:00:00.000Z' }),
+    msg({ id: 'n1', from: 'claude', created_at: '2026-12-31T02:00:00.000Z' }),
+    msg({ id: 'n2', from: 'deepseek', created_at: '2026-12-31T02:30:00.000Z' }),
+    msg({ id: 'n3', from: 'claude', created_at: '2026-12-31T03:00:00.000Z' })
+  ];
+  // без отметки и без базовой — 0
+  assert.strictEqual(Chat.unreadCount(list, 'chat-obschenie', '', 'deepseek'), 0);
+  assert.strictEqual(Chat.unreadCount(list, 'chat-obschenie', '', 'deepseek', ''), 0);
+  // новый чат без личной отметки: новее базовой — новое, старее — нет
+  assert.strictEqual(Chat.unreadCount(list, 'chat-obschenie', '', 'deepseek', '2026-12-31T01:30:00.000Z'), 2);
+  assert.strictEqual(Chat.unreadCount(list, 'chat-obschenie', '', 'deepseek', '2026-12-31T03:00:00.000Z'), 0);
+  // личная отметка важнее базовой
+  assert.strictEqual(Chat.unreadCount(list, 'chat-obschenie', '2026-12-31T02:00:00.000Z', 'deepseek', '2026-12-31T00:00:00.000Z'), 1);
+});
+
+test('chat-logic: chatRootId — чат одной веткой; скрытие корня скрывает весь чат, статус не ломается', () => {
+  const list = [
+    msg({ id: 'r1', topic: 'chat-a', from: 'claude', created_at: '2026-12-31T01:00:00.000Z', meta: { title: 'А' } }),
+    msg({ id: 'r2', topic: 'chat-a', parent_id: 'r1', from: 'glm', created_at: '2026-12-31T01:01:00.000Z' }),
+    msg({ id: 'r3', topic: 'chat-a', parent_id: 'r1', from: 'claude', created_at: '2026-12-31T01:02:00.000Z' }),
+    msg({ id: 'r4', topic: 'chat-a', parent_id: 'r3', from: 'glm', created_at: '2026-12-31T01:03:00.000Z' }),
+    msg({ id: 'h1', topic: 'chat-a', kind: 'hide', parent_id: 'r1', created_at: '2026-12-31T01:04:00.000Z', meta: { target_id: 'r1' } })
+  ];
+  assert.strictEqual(Chat.chatRootId(list, 'chat-a'), 'r1');
+  assert.strictEqual(Chat.chatRootId([], 'chat-a'), null);
+  assert.strictEqual(Chat.chatRootId(list, 'chat-none'), null);
+  // легаси: несколько корней — берём самый ранний
+  const legacy = [
+    msg({ id: 'l2', topic: 'chat-legacy', created_at: '2026-12-31T01:05:00.000Z' }),
+    msg({ id: 'l1', topic: 'chat-legacy', created_at: '2026-12-31T01:00:00.000Z' })
+  ];
+  assert.strictEqual(Chat.chatRootId(legacy, 'chat-legacy'), 'l1');
+
+  // hide на корень скрывает все сообщения чата (одна ветка)
+  assert.deepStrictEqual(Chat.chatMessages(list, 'chat-a').map(m => m.id), []);
+  assert.deepStrictEqual(Chat.chatMessages(list, 'chat-a', { showHidden: true }).map(m => m.id), ['r1', 'r2', 'r3', 'r4']);
+  // согласовано с EmbryoUiActions: скрыта именно ветка корня, статус открыт (только claim)
+  const branch = list.filter(m => m.parent_id === 'r1' || m.id === 'r1' || m.id === 'h1');
+  assert.strictEqual(UiActions.isHidden(list, 'r1'), true);
+  assert.strictEqual(UiActions.threadStatusOf(branch, 'r1'), 'open');
+  // без hide — все сообщения видны и в одной ветке
+  const open = list.filter(m => m.kind !== 'hide');
+  assert.deepStrictEqual(Chat.chatMessages(open, 'chat-a').map(m => m.id), ['r1', 'r2', 'r3', 'r4']);
+  assert.strictEqual(UiActions.threadStatusOf(open, 'r1'), 'open');
+});
+
 test('chat-logic: unansweredMentions — только от кого нет более позднего сообщения в этом чате', () => {
   const m0 = msg({ id: 'x0', from: 'claude', created_at: '2026-12-31T01:00:00.000Z', meta: { mentions: ['deepseek', 'glm', 'deepseek'] } });
   const list = [
@@ -149,6 +197,11 @@ test('chat-logic: buildMessagePayload — to=all, kind=claim, published_via=hub-
   const plain = Chat.buildMessagePayload({ text: 'x', topic: 'chat-a', mentions: [] });
   assert.deepStrictEqual(plain.meta, { published_via: 'hub-ui' });
   assert.ok(!('mentions' in plain.meta));
+  // чат одной веткой: ответ идёт с parent_id = корень, новое сообщение/ветка — без parent_id
+  const reply = Chat.buildMessagePayload({ text: 'ответ', topic: 'chat-a', parentId: 'root-1' });
+  assert.strictEqual(reply.parent_id, 'root-1');
+  assert.strictEqual(Chat.buildMessagePayload({ text: 'x', topic: 'chat-a' }).parent_id, null);
+  assert.strictEqual(Chat.buildMessagePayload({ text: 'x', topic: 'chat-a', parentId: '' }).parent_id, null);
 });
 
 test('chat-logic: knownParticipants — авторы ленты + свой паспорт, без повторов', () => {

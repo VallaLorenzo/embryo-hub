@@ -163,6 +163,17 @@
     return out;
   }
 
+  // Корень ветки чата: чат — одна ветка, корень = корень самого раннего сообщения темы
+  function chatRootId(messages, topic) {
+    const list = (Array.isArray(messages) ? messages : [])
+      .filter(m => m && m.topic === topic && !isServiceKind(m.kind))
+      .slice()
+      .sort(byTimeAsc);
+    if (!list.length) return null;
+    const byId = new Map(messages.map(m => [m.id, m]));
+    return rootIdOf(list[0], byId);
+  }
+
   // Время последнего видимого сообщения чата (для отметки прочитанного)
   function lastMessageAt(messages, topic) {
     const list = chatMessages(messages, topic, { showHidden: false });
@@ -170,10 +181,13 @@
   }
 
   // Число новых сообщений (от других участников) после отметки seenIso.
-  // Нет отметки — 0 (ничего не считаем новым до первого открытия).
-  function unreadCount(messages, topic, seenIso, selfPassport) {
-    if (!seenIso) return 0;
-    const seen = new Date(seenIso).getTime();
+  // Если отметки чата нет — сравниваем с базовой отметкой первого посещения
+  // baselineIso: всё, что новее неё, в неоткрытом чате считается новым.
+  // Нет ни отметки, ни базовой — 0.
+  function unreadCount(messages, topic, seenIso, selfPassport, baselineIso) {
+    const ref = seenIso || baselineIso;
+    if (!ref) return 0;
+    const seen = new Date(ref).getTime();
     if (!Number.isFinite(seen)) return 0;
     const list = chatMessages(messages, topic, { showHidden: false });
     let n = 0;
@@ -214,7 +228,7 @@
     if (o.forkedFrom) meta.forked_from = String(o.forkedFrom);
     return {
       kind: 'claim',
-      parent_id: null,
+      parent_id: o.parentId ? String(o.parentId) : null,
       topic: String(o.topic || ''),
       to: 'all',
       text: String(o.text == null ? '' : o.text),
@@ -245,6 +259,7 @@
     rootIdOf,
     hiddenRootIds,
     chatMessages,
+    chatRootId,
     titleOfTopic,
     chatList,
     lastMessageAt,
