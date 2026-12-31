@@ -141,6 +141,70 @@ test('REST: coordinator key requires meta.published_via', async () => {
   assert.strictEqual(ok.json.from, 'coordinator');
 });
 
+// --- Coordinator bootstrap entry point (initial instructions) ---
+
+async function bootstrapServer() {
+  return await startServer({ AUTH_KEYS: KEYS, COORDINATOR_API_KEY: 'coord-secret' });
+}
+
+test('GET /api/coordinator/bootstrap: 401 without coordinator key', async () => {
+  const s = await bootstrapServer();
+  try {
+    assert.strictEqual((await call(s, 'GET', '/api/coordinator/bootstrap')).status, 401);
+    assert.strictEqual((await call(s, 'GET', '/api/coordinator/bootstrap', { auth: ALPHA })).status, 401);
+  } finally { await s.stop(); }
+});
+
+test('GET /api/coordinator/bootstrap: 200 with coordinator key, returns instructions + state', async () => {
+  const s = await bootstrapServer();
+  try {
+    await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ text: 'bootstrap claim one' }) });
+    await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ text: 'bootstrap claim two' }) });
+    const r = await call(s, 'GET', '/api/coordinator/bootstrap', { auth: COORD });
+    assert.strictEqual(r.status, 200, r.text);
+    assert.strictEqual(r.json.passport.role, 'coordinator');
+    assert.strictEqual(r.json.passport.version, 'v0.1-bootstrap');
+    assert.deepStrictEqual(r.json.passport.prohibitions, ['no_canon_mutation', 'no_thread_close']);
+    assert.ok(typeof r.json.instructions === 'string' && r.json.instructions.length > 0);
+    assert.ok(typeof r.json.task === 'string' && r.json.task.length > 0);
+    assert.deepStrictEqual(r.json.output_contract.format, 'json');
+    assert.ok(Array.isArray(r.json.output_contract.sections));
+    assert.deepStrictEqual(r.json.output_contract.sections, ['summary', 'open_questions', 'conflicts', 'recommendations', 'citations']);
+    assert.ok(Array.isArray(r.json.state.threads_summary));
+    assert.ok(Array.isArray(r.json.state.recent_events));
+    assert.strictEqual(r.json.state.recent_events.length, 2);
+    assert.strictEqual(r.json.state.recent_events[0].text, 'bootstrap claim two');
+    assert.strictEqual(r.json.state.recent_events[1].text, 'bootstrap claim one');
+    assert.ok(typeof r.json.state.generated_at === 'string');
+    assert.strictEqual(typeof r.json.state.meta.messages_total, 'number');
+    assert.strictEqual(r.json.state.meta.messages_total, 2);
+  } finally { await s.stop(); }
+});
+
+test('GET /api/organs/coordinator/bundle: alias returns the same package', async () => {
+  const s = await bootstrapServer();
+  try {
+    const r = await call(s, 'GET', '/api/organs/coordinator/bundle', { auth: COORD });
+    assert.strictEqual(r.status, 200, r.text);
+    assert.strictEqual(r.json.passport.role, 'coordinator');
+    assert.ok(typeof r.json.instructions === 'string');
+    assert.ok(Array.isArray(r.json.state.recent_events));
+  } finally { await s.stop(); }
+});
+
+test('GET /api/coordinator/bootstrap: limit clamps recent_events', async () => {
+  const s = await bootstrapServer();
+  try {
+    await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ text: 'limit-one' }) });
+    const m2 = await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ text: 'limit-two' }) });
+    const r = await call(s, 'GET', '/api/coordinator/bootstrap?limit=2', { auth: COORD });
+    assert.strictEqual(r.status, 200, r.text);
+    assert.strictEqual(r.json.state.recent_events.length, 2);
+    assert.strictEqual(r.json.state.recent_events[0].id, m2.json.id);
+    assert.strictEqual(r.json.state.recent_events[1].text, 'limit-one');
+  } finally { await s.stop(); }
+});
+
 test('MCP: personal key on own path/alias ok, on another agent path -> 403', async () => {
   assert.strictEqual((await call(srv, 'POST', '/mcp/alpha', { auth: ALPHA, headers: { Accept: 'application/json, text/event-stream' },
     body: { jsonrpc: '2.0', id: 1, method: 'tools/list' } })).status, 200);
