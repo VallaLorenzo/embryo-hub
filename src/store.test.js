@@ -44,6 +44,7 @@ const storeModule = require('./store-supabase.js');
 async function withStubQuery(queryFn, fn) {
   const origQuery = storeModule.pool.query;
   storeModule.pool.query = queryFn;
+  storeModule.setPoolForTesting(storeModule.pool); // сброс кэша ленты
   try {
     return await fn();
   } finally {
@@ -507,4 +508,25 @@ test('getInbox: topic array AND exclude_topics combine', async (t) => {
   const list = await withStubQuery(stub.query, () => storeModule.getInbox('deepseek', { topic: ['topic-one', 'topic-two'], exclude_topics: ['topic-two'] }));
   assert.ok(list.some(m => m.id === 't1'), 'topic-one included');
   assert.ok(!list.some(m => m.id === 't2'), 'topic-two excluded');
+});
+
+test('readAll: after the first full load only new rows are fetched', async () => {
+  const row = (id, at) => ({ id, parent_id: null, topic: 't', round: 1, from_agent: 'a', to_agent: 'all',
+    kind: 'claim', status: 'open', created_at: new Date(at), text: id, meta: null });
+  const calls = [];
+  const origQuery = storeModule.pool.query;
+  storeModule.pool.query = async (q, p) => {
+    if (!/^SELECT/.test(q)) return { rows: [] };
+    calls.push({ q, p });
+    return { rows: p ? [row('m1', '2026-01-01T00:00:00Z'), row('m2', '2026-01-01T00:01:00Z')] : [row('m1', '2026-01-01T00:00:00Z')] };
+  };
+  storeModule.setPoolForTesting(storeModule.pool);
+  try {
+    assert.strictEqual((await storeModule.readAll()).length, 1);
+    assert.deepStrictEqual((await storeModule.filterMessages({})).map(m => m.id), ['m1', 'm2']);
+    assert.match(calls[1].q, /WHERE created_at > \$1/);
+    assert.strictEqual(calls[1].p[0], '2025-12-31T23:58:00.000Z');
+  } finally {
+    storeModule.pool.query = origQuery;
+  }
 });

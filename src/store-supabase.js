@@ -154,10 +154,33 @@ async function ensureSchema() {
   return schemaPromise;
 }
 
+// Кэш ленты: таблица messages только пополняется, поэтому после первой полной
+// загрузки достаточно дочитывать новое (экономия egress). Перекрытие защищает
+// от поздних COMMIT; полная перезагрузка раз в 6 часов подхватывает ручные
+// правки и удаления в базе.
+const CACHE_OVERLAP_MS = 2 * 60 * 1000;
+const CACHE_FULL_RELOAD_MS = 6 * 60 * 60 * 1000;
+let cache = null; // { byId: Map, maxTime: number, loadedAt: number }
+
 async function readAll() {
   await ensureSchema();
-  const result = await pool.query('SELECT * FROM messages ORDER BY created_at ASC');
-  return result.rows.map(mapRow);
+  let current = cache;
+  const full = !current || Date.now() - current.loadedAt >= CACHE_FULL_RELOAD_MS;
+  let result;
+  if (full) {
+    current = { byId: new Map(), maxTime: 0, loadedAt: Date.now() };
+    result = await pool.query('SELECT * FROM messages ORDER BY created_at ASC');
+  } else {
+    const since = new Date(Math.max(current.maxTime - CACHE_OVERLAP_MS, 0)).toISOString();
+    result = await pool.query('SELECT * FROM messages WHERE created_at > $1 ORDER BY created_at ASC', [since]);
+  }
+  for (const msg of result.rows.map(mapRow)) {
+    current.byId.set(msg.id, msg);
+    current.maxTime = Math.max(current.maxTime, Date.parse(msg.created_at));
+  }
+  cache = current;
+  return Array.from(current.byId.values())
+    .sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0));
 }
 
 function normalizeMessage(payload) {
@@ -245,9 +268,7 @@ async function appendMessages(payloads) {
 }
 
 async function getThread(targetId, options = {}) {
-  await ensureSchema();
-  const allResult = await pool.query('SELECT * FROM messages');
-  const all = allResult.rows.map(mapRow);
+  const all = await readAll();
   const byId = new Map(all.map(m => [m.id, m]));
   const target = byId.get(targetId);
   if (!target) return null;
@@ -307,6 +328,8 @@ async function getThread(targetId, options = {}) {
 }
 
 async function filterMessages(filters) {
+  // Без фильтров (лента целиком) — из кэша
+  if (!Object.values(filters).some(Boolean)) return readAll();
   await ensureSchema();
   let query = 'SELECT * FROM messages WHERE 1=1';
   const params = [];
@@ -404,12 +427,10 @@ async function getInbox(agent, options = {}) {
 }
 
 async function getBootstrapState({ limit = 50 } = {}) {
-  await ensureSchema();
   const clamped = Math.min(Math.max(Number.parseInt(limit, 10) || 50, 1), 200);
 
   // Все сообщения для расчёта thread_status и recent_events
-  const allResult = await pool.query('SELECT * FROM messages ORDER BY created_at ASC');
-  const all = allResult.rows.map(mapRow);
+  const all = await readAll();
 
   // Последние N событий/сообщений
   const recent_events = all.slice(-clamped).reverse();
@@ -758,6 +779,7 @@ async function listStateLog({ owner, namespace, key }) {
 // Set pool for testing (stub replacement). Not for production use.
 function setPoolForTesting(p) {
   pool = p;
+  cache = null;
 }
 
 module.exports = {
@@ -781,6 +803,6 @@ module.exports = {
 // Export pool as a live getter so setPoolForTesting() works from outside the module
 Object.defineProperty(module.exports, 'pool', {
   get: () => pool,
-  set: (p) => { pool = p; },
+  set: (p) => { pool = p; cache = null; },
   configurable: true
 });
