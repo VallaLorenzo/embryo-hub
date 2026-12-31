@@ -155,6 +155,8 @@
     const STORAGE_KEY = 'embryo-hub-api-key';
     const SEEN_KEY_PREFIX = 'embryo-hub-chat-seen';
     const AUTO_REFRESH_MS = 40000;
+    // Запас к since: курсор минус 2 минуты (перекрытие безопасно — слияние по id)
+    const SINCE_BUFFER_MS = 2 * 60 * 1000;
     const HIDE_HINT = 'скрыто только на этой странице, в API и у агентов ветка видна';
 
     let apiKey = '';
@@ -165,6 +167,9 @@
     let userHasWriteScope = false;
     let seenMap = {};
     let baselineIso = '';
+    // Курсор инкрементальной загрузки: самый поздний created_at из ответов
+    // сервера на GET /messages (не из своей отправки).
+    let serverMaxIso = '';
     let drafts = {}; // черновик на каждый topic
     let mentionsByTopic = {}; // выбранные адресаты на каждый topic
     let newChatMentions = new Set();
@@ -293,16 +298,40 @@
       }
     }
 
-    async function fetchMessages() {
+    // since для инкрементального запроса: самый поздний created_at из ответов
+    // сервера минус 2 минуты запаса (часы клиента/сервера и порядок записи).
+    function sinceFromCursor() {
+      if (!serverMaxIso) return '';
+      const t = new Date(serverMaxIso).getTime();
+      if (!Number.isFinite(t)) return '';
+      return new Date(t - SINCE_BUFFER_MS).toISOString();
+    }
+
+    // full=true — полная загрузка (первая, кнопка «Обновить», смена ключа);
+    // full=false — только новое: GET /messages?since=..., слияние по id без дублей.
+    // Своя отправка курсор не двигает, иначе можно пропустить чужие сообщения.
+    async function fetchMessages(full) {
       try {
-        const res = await fetch(API_BASE + '/messages', { headers: getAuthHeaders() });
+        const since = (!full && serverMaxIso) ? sinceFromCursor() : '';
+        const url = API_BASE + '/messages' + (since ? '?since=' + encodeURIComponent(since) : '');
+        const res = await fetch(url, { headers: getAuthHeaders() });
         if (res.status === 401) {
           handleUnauthorized();
           return;
         }
         if (!res.ok) return;
         const data = await res.json();
-        allMessages = Array.isArray(data.messages) ? data.messages : [];
+        const got = Array.isArray(data.messages) ? data.messages : [];
+        if (since) {
+          allMessages = Chat.mergeMessages(allMessages, got);
+        } else {
+          allMessages = got;
+          serverMaxIso = '';
+        }
+        const maxIso = Chat.maxCreatedAt(got);
+        if (maxIso && (!serverMaxIso || new Date(maxIso).getTime() > new Date(serverMaxIso).getTime())) {
+          serverMaxIso = maxIso;
+        }
         if (pendingTopic) {
           const t = pendingTopic;
           pendingTopic = '';
@@ -567,7 +596,8 @@
           mentions: Array.from(currentMentions(topic))
         });
         const saved = await postMessage(payload);
-        allMessages.push(saved && saved.id ? saved : Object.assign({ id: 'local-' + Date.now(), from: selfPassport || 'me', created_at: new Date().toISOString() }, payload));
+        // слияние по id: не задваиваем, если это сообщение уже пришло инкрементом
+        allMessages = Chat.mergeMessages(allMessages, [saved && saved.id ? saved : Object.assign({ id: 'local-' + Date.now(), from: selfPassport || 'me', created_at: new Date().toISOString() }, payload)]);
         textEl.value = '';
         drafts[topic] = '';
         mentionsByTopic[topic] = new Set();
@@ -680,7 +710,7 @@
           parentId: null
         });
         const saved = await postMessage(payload);
-        allMessages.push(saved && saved.id ? saved : Object.assign({ id: 'local-' + Date.now(), from: selfPassport || 'me', created_at: new Date().toISOString() }, payload));
+        allMessages = Chat.mergeMessages(allMessages, [saved && saved.id ? saved : Object.assign({ id: 'local-' + Date.now(), from: selfPassport || 'me', created_at: new Date().toISOString() }, payload)]);
         closeNewChat();
         selectChat(topic);
       } catch (err) {
@@ -689,7 +719,8 @@
     }
 
     // ---- События ----
-    document.getElementById('refreshBtn').addEventListener('click', () => { fetchMessages(); });
+    // Кнопка «Обновить» — полная загрузка ленты
+    document.getElementById('refreshBtn').addEventListener('click', () => { fetchMessages(true); });
 
     document.getElementById('showHiddenToggle').addEventListener('change', (e) => {
       showHidden = !!e.target.checked;
@@ -729,7 +760,7 @@
         input.value = '';
         updateAuthUI();
         fetchWhoami();
-        fetchMessages();
+        fetchMessages(true);
       }
     });
 
@@ -738,7 +769,8 @@
     });
 
     // Автообновление, пока страница открыта и видима (текст в поле ввода и прокрутка сохраняются:
-    // композер не перерисовывается, лента восстанавливает scrollTop)
+    // композер не перерисовывается, лента восстанавливает scrollTop).
+    // Запрашивается только новое: GET /messages?since=<курсор - 2 мин>.
     refreshTimer = setInterval(() => {
       if (document.hidden) return;
       if (!apiKey) return;
@@ -761,7 +793,8 @@
     } catch { /* ignore */ }
     updateAuthUI();
     if (apiKey) fetchWhoami();
-    fetchMessages();
+    // Первая загрузка — полная лента
+    fetchMessages(true);
   </script>
 </body>
 </html>

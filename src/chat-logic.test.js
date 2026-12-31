@@ -210,6 +210,39 @@ test('chat-logic: knownParticipants — авторы ленты + свой па�
   assert.deepStrictEqual(Chat.knownParticipants([], ''), []);
 });
 
+test('chat-logic: maxCreatedAt — самый поздний created_at или пустая строка', () => {
+  const list = [
+    msg({ id: 'm1', created_at: '2026-12-31T01:00:00.000Z' }),
+    msg({ id: 'm2', created_at: '2026-12-31T03:00:00.000Z' }),
+    msg({ id: 'm3', created_at: '2026-12-31T02:00:00.000Z' }),
+    { id: 'bad', created_at: 'not-a-date' },
+    { id: 'none' }
+  ];
+  assert.strictEqual(Chat.maxCreatedAt(list), '2026-12-31T03:00:00.000Z');
+  assert.strictEqual(Chat.maxCreatedAt([]), '');
+  assert.strictEqual(Chat.maxCreatedAt(null), '');
+});
+
+test('chat-logic: mergeMessages — слияние по id без дублей, пришедшее перекрывает старое, порядок по времени', () => {
+  const existing = [
+    msg({ id: 'x1', created_at: '2026-12-31T01:00:00.000Z', text: 'старое' }),
+    msg({ id: 'x2', created_at: '2026-12-31T02:00:00.000Z', text: 'второе' })
+  ];
+  const incoming = [
+    msg({ id: 'x2', created_at: '2026-12-31T02:00:00.000Z', text: 'второе (обновлено)' }),
+    msg({ id: 'x3', created_at: '2026-12-31T02:30:00.000Z', text: 'третье' }),
+    msg({ id: 'x1', created_at: '2026-12-31T01:00:00.000Z', text: 'первое (повтор)' })
+  ];
+  const merged = Chat.mergeMessages(existing, incoming);
+  assert.deepStrictEqual(merged.map(m => m.id), ['x1', 'x2', 'x3'], 'без дублей, по времени');
+  assert.strictEqual(merged.find(m => m.id === 'x2').text, 'второе (обновлено)', 'пришедшее перекрывает старое');
+  assert.strictEqual(merged.find(m => m.id === 'x1').text, 'первое (повтор)', 'повтор перекрывает старое');
+  // пустые списки
+  assert.deepStrictEqual(Chat.mergeMessages([], incoming).map(m => m.id), ['x1', 'x2', 'x3'], 'порядок по времени');
+  assert.deepStrictEqual(Chat.mergeMessages(existing, []).map(m => m.id), ['x1', 'x2']);
+  assert.deepStrictEqual(Chat.mergeMessages(null, null), []);
+});
+
 test('chat-logic: модуль подключается и в браузере (UMD, без require)', () => {
   const src = fs.readFileSync(path.join(ROOT, 'public', 'chat-logic.js'), 'utf8');
   assert.ok(src.includes('module.exports'));

@@ -1018,3 +1018,53 @@ test('allowed_kinds: missing kind counts as claim (MCP)', async () => {
     } finally { await s2.stop(); }
   } finally { await s.stop(); }
 });
+
+// --- task-hub-chat-2: GET /messages?since (инкрементальная загрузка) ---
+
+test('GET /messages?since: отдаёт только сообщения с created_at > since, сочетается с фильтрами; неверная дата — 400', async () => {
+  const s = await startServer({ AUTH_KEYS: KEYS });
+  try {
+    const old = await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ topic: 't-since', text: 'старое' }) });
+    assert.strictEqual(old.status, 201, old.text);
+    // граница между старым и новым сообщением (реальное время сервера)
+    const boundary = new Date(Date.now() + 1).toISOString();
+    await new Promise(r => setTimeout(r, 50));
+    const fresh = await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ topic: 't-since', text: 'новое' }) });
+    assert.strictEqual(fresh.status, 201, fresh.text);
+    const otherTopic = await call(s, 'POST', '/messages', { auth: ALPHA, body: msg({ topic: 't-other', text: 'другая тема' }) });
+    assert.strictEqual(otherTopic.status, 201, otherTopic.text);
+
+    // без since — прежнее поведение: оба сообщения темы
+    const all = await call(s, 'GET', '/messages?topic=t-since', { auth: ALPHA });
+    assert.strictEqual(all.status, 200, all.text);
+    assert.deepStrictEqual(all.json.messages.map(m => m.id).sort(), [old.json.id, fresh.json.id].sort(), 'без since — все сообщения темы');
+
+    // since: только новое
+    const inc = await call(s, 'GET', '/messages?topic=t-since&since=' + encodeURIComponent(boundary), { auth: ALPHA });
+    assert.strictEqual(inc.status, 200, inc.text);
+    assert.deepStrictEqual(inc.json.messages.map(m => m.id), [fresh.json.id], 'since отсекает старое, условие в SQL');
+    assert.strictEqual(inc.json.count, 1);
+
+    // since без темы: отдаёт всё новее границы, включая другую тему
+    const incAll = await call(s, 'GET', '/messages?since=' + encodeURIComponent(boundary), { auth: ALPHA });
+    assert.strictEqual(incAll.status, 200, incAll.text);
+    const ids = incAll.json.messages.map(m => m.id);
+    assert.ok(ids.includes(fresh.json.id) && ids.includes(otherTopic.json.id), 'since без topic — все новые: ' + JSON.stringify(ids));
+    assert.ok(!ids.includes(old.json.id), 'старое не попало');
+
+    // since в будущем — пусто
+    const future = await call(s, 'GET', '/messages?since=' + encodeURIComponent('2099-01-01T00:00:00.000Z'), { auth: ALPHA });
+    assert.strictEqual(future.status, 200, future.text);
+    assert.deepStrictEqual(future.json.messages, [], 'новее будущей даты ничего нет');
+
+    // пустой since= — как без since
+    const empty = await call(s, 'GET', '/messages?topic=t-since&since=', { auth: ALPHA });
+    assert.strictEqual(empty.status, 200, empty.text);
+    assert.strictEqual(empty.json.messages.length, 2, 'пустой since — без фильтра');
+
+    // неверная дата — 400
+    const bad = await call(s, 'GET', '/messages?since=not-a-date', { auth: ALPHA });
+    assert.strictEqual(bad.status, 400, bad.text);
+    assert.ok(/Invalid since parameter/.test(bad.json.error), bad.text);
+  } finally { await s.stop(); }
+});

@@ -236,6 +236,33 @@
     };
   }
 
+  // Самый поздний created_at из списка (строка как пришла) или '' — курсор для since
+  function maxCreatedAt(messages) {
+    let max = '';
+    let maxT = -Infinity;
+    for (const m of (Array.isArray(messages) ? messages : [])) {
+      if (!m || typeof m.created_at !== 'string') continue;
+      const t = new Date(m.created_at).getTime();
+      if (!Number.isFinite(t) || t <= maxT) continue;
+      maxT = t;
+      max = m.created_at;
+    }
+    return max;
+  }
+
+  // Инкрементальная загрузка: слияние ленты по id без дублей (пришедшее
+  // перекрывает старое), порядок по времени (ASC).
+  function mergeMessages(existing, incoming) {
+    const map = new Map();
+    for (const m of (Array.isArray(existing) ? existing : [])) {
+      if (m && m.id != null) map.set(m.id, m);
+    }
+    for (const m of (Array.isArray(incoming) ? incoming : [])) {
+      if (m && m.id != null) map.set(m.id, m);
+    }
+    return Array.from(map.values()).sort(byTimeAsc);
+  }
+
   // Участники для выбора адресатов: уникальные авторы из ленты + свой паспорт
   function knownParticipants(messages, selfPassport) {
     const set = new Set();
@@ -266,6 +293,8 @@
     unreadCount,
     unansweredMentions,
     buildMessagePayload,
+    maxCreatedAt,
+    mergeMessages,
     knownParticipants
   };
 }));

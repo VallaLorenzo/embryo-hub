@@ -73,7 +73,13 @@ function loadPage(opts) {
         return json(201, saved);
       }
       if (u.pathname === '/messages') {
-        return json(200, { messages: window._messages.slice() });
+        const since = u.searchParams.get('since');
+        let list = window._messages.slice();
+        if (since) {
+          const t = Date.parse(since);
+          list = list.filter(x => Date.parse(x.created_at) > t);
+        }
+        return json(200, { messages: list });
       }
       return json(404, { error: 'Not found' });
     };
@@ -98,6 +104,12 @@ function postsOf(window) {
 }
 function chatItems(document) {
   return Array.from(document.querySelectorAll('#chatList li.chat-item'));
+}
+function getsOf(window) {
+  return Array.from(window._fetchLog).filter(e => e.method === 'GET' && e.url.startsWith('/messages'));
+}
+function feedIds(document) {
+  return Array.from(document.querySelectorAll('#chatFeed .chat-msg')).map(el => el.dataset.id);
 }
 function feedTexts(document) {
   return Array.from(document.querySelectorAll('#chatFeed .chat-msg .msg-text')).map(el => el.textContent);
@@ -320,12 +332,13 @@ test('chat.html: автообновление не стирает чернови
     feed.scrollTop = 100;
     // новое чужое сообщение в ленте
     window._messages.push({ id: 'b-new', parent_id: 'b-root', topic: 'chat-beta', round: 2, from: 'claude', to: 'all', kind: 'claim', status: 'open', created_at: '2026-12-31T05:00:00.000Z', text: 'Свежее сообщение', meta: { published_via: 'hub-ui' } });
-    const fetchesBefore = window._fetchLog.filter(e => e.url === '/messages' && e.method === 'GET').length;
+    const fetchesBefore = getsOf(window).length;
     // jsdom по умолчанию hidden=true (prerender) — эмулируем видимую вкладку
     Object.defineProperty(document, 'hidden', { configurable: true, value: false });
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     document.dispatchEvent(new window.Event('visibilitychange'));
-    assert.ok(await waitFor(() => window._fetchLog.filter(e => e.url === '/messages' && e.method === 'GET').length > fetchesBefore), 'повторный GET /messages');
+    assert.ok(await waitFor(() => getsOf(window).length > fetchesBefore), 'повторный GET /messages');
+    assert.ok(getsOf(window)[getsOf(window).length - 1].url.includes('?since='), 'повторный запрос — с since');
     assert.ok(await waitFor(() => feedTexts(document).some(t => t.includes('Свежее сообщение'))), 'новое сообщение отрисовано');
     assert.strictEqual(document.getElementById('composeText').value, draft, 'черновик сохранён');
     assert.strictEqual(feed.scrollTop, 100, 'позиция прокрутки сохранена');
@@ -511,6 +524,130 @@ test('ревью п.6: ответы чата — одна ветка (parent_id 
     assert.ok(await waitFor(() => postsOf(window).length === 2), 'POST нового чата');
     assert.strictEqual(postsOf(window)[1].parent_id, null, 'первое сообщение нового чата — корень');
     assert.strictEqual(postsOf(window)[1].topic, 'chat-novyy-koren');
+  } finally {
+    dom.window.close();
+  }
+});
+
+// ---- task-hub-chat-2: инкрементальная загрузка ленты ----
+
+function makeVisible(document) {
+  Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+}
+
+test('task-hub-chat-2: первая загрузка полная, автообновление — с since (курсор − 2 минуты)', async () => {
+  const { dom, window, document } = loadPage({});
+  try {
+    assert.ok(await waitFor(() => chatItems(document).length === 2), 'список чатов отрисован');
+    assert.strictEqual(getsOf(window).length, 1, 'первый GET /messages');
+    assert.strictEqual(getsOf(window)[0].url, '/messages', 'первая загрузка — полная, без since');
+
+    makeVisible(document);
+    document.dispatchEvent(new window.Event('visibilitychange'));
+    assert.ok(await waitFor(() => getsOf(window).length === 2), 'второй GET /messages');
+    // самый поздний created_at в фикстуре — g-root 03:00:00; курсор минус 2 минуты = 02:58:00
+    const since = new URL(getsOf(window)[1].url, 'http://localhost').searchParams.get('since');
+    assert.strictEqual(since, '2026-12-31T02:58:00.000Z', 'since = самый поздний created_at от сервера − 2 мин');
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('task-hub-chat-2: слияние по id без дублей; «Обновить» — полная загрузка', async () => {
+  const { dom, window, document } = loadPage({});
+  try {
+    assert.ok(await waitFor(() => chatItems(document).length === 2), 'список чатов');
+    openChat(document, 'chat-alpha');
+    assert.ok(await waitFor(() => feedIds(document).length === 2), 'лента chat-alpha: root и ответ');
+    makeVisible(document);
+
+    // новое чужое сообщение — инкремент приносит только его
+    window._messages.push({ id: 'a-new-1', parent_id: 'a-root', topic: 'chat-alpha', round: 4, from: 'claude', to: 'all', kind: 'claim', status: 'open', created_at: '2026-12-31T05:00:00.000Z', text: 'Новое при инкременте', meta: { published_via: 'hub-ui' } });
+    document.dispatchEvent(new window.Event('visibilitychange'));
+    assert.ok(await waitFor(() => feedTexts(document).some(t => t.includes('Новое при инкременте'))), 'новое сообщение пришло по since');
+    let ids = feedIds(document);
+    assert.strictEqual(ids.length, 3, 'в ленте 3 сообщения без дублей: ' + JSON.stringify(ids));
+    assert.strictEqual(new Set(ids).size, ids.length, 'дублей нет');
+    assert.ok(ids.includes('a-root') && ids.includes('a-reply'), 'старые сообщения не потеряны');
+
+    // ещё одно: снова инкремент — и снова без дублей
+    window._messages.push({ id: 'a-new-2', parent_id: 'a-root', topic: 'chat-alpha', round: 5, from: 'glm', to: 'all', kind: 'claim', status: 'open', created_at: '2026-12-31T05:01:00.000Z', text: 'Ещё одно новое', meta: { published_via: 'hub-ui' } });
+    document.dispatchEvent(new window.Event('visibilitychange'));
+    assert.ok(await waitFor(() => feedTexts(document).some(t => t.includes('Ещё одно новое'))), 'второе новое сообщение');
+    ids = feedIds(document);
+    assert.strictEqual(ids.length, 4, 'в ленте 4 сообщения: ' + JSON.stringify(ids));
+    assert.strictEqual(new Set(ids).size, ids.length, 'дублей нет');
+    assert.ok(getsOf(window).slice(1).every(e => new URL(e.url, 'http://localhost').searchParams.get('since')), 'инкременты шли с since');
+
+    // кнопка «Обновить» — полная загрузка (без since), всё на месте и без дублей
+    const before = getsOf(window).length;
+    document.getElementById('refreshBtn').click();
+    assert.ok(await waitFor(() => getsOf(window).length > before), 'GET по кнопке Обновить');
+    const lastUrl = getsOf(window)[getsOf(window).length - 1].url;
+    assert.strictEqual(lastUrl, '/messages', 'Обновить запрашивает полную ленту без since');
+    assert.ok(await waitFor(() => feedIds(document).length === 4), 'после полной загрузки 4 сообщения');
+    ids = feedIds(document);
+    assert.strictEqual(new Set(ids).size, ids.length, 'дублей нет и после полной загрузки');
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('task-hub-chat-2: своя отправка не сдвигает since — чужое сообщение не пропускается', async () => {
+  const { dom, window, document } = loadPage({});
+  try {
+    assert.ok(await waitFor(() => chatItems(document).length === 2), 'список чатов');
+    openChat(document, 'chat-beta');
+    assert.ok(await waitFor(() => document.getElementById('composeForm').style.display === 'block'));
+    makeVisible(document);
+
+    // своя отправка: мок вернёт saved с created_at 04:00:01
+    document.getElementById('composeText').value = 'Моё сообщение';
+    document.getElementById('composeForm').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    assert.ok(await waitFor(() => postsOf(window).length === 1), 'POST своей отправки');
+    assert.ok(await waitFor(() => feedTexts(document).some(t => t.includes('Моё сообщение'))), 'своё сообщение отрисовано');
+
+    // чужое сообщение с created_at 03:57 — раньше своей отправки (04:00:01),
+    // но позже прошлого курсора (02:58). Если бы курсор сдвинулся на 03:58:01, оно бы потерялось.
+    window._messages.push({ id: 'b-foreign', parent_id: 'b-root', topic: 'chat-beta', round: 9, from: 'claude', to: 'all', kind: 'claim', status: 'open', created_at: '2026-12-31T03:57:00.000Z', text: 'Чужое после своей отправки', meta: { published_via: 'hub-ui' } });
+    document.dispatchEvent(new window.Event('visibilitychange'));
+    assert.ok(await waitFor(() => feedTexts(document).some(t => t.includes('Чужое после своей отправки'))), 'чужое сообщение не пропущено');
+    const last = getsOf(window)[getsOf(window).length - 1];
+    const since = new URL(last.url, 'http://localhost').searchParams.get('since');
+    assert.strictEqual(since, '2026-12-31T02:58:00.000Z', 'since остался от серверного курсора, а не от своей отправки');
+    const ids = feedIds(document);
+    assert.strictEqual(new Set(ids).size, ids.length, 'своё сообщение не задвоилось после инкремента: ' + JSON.stringify(ids));
+    assert.strictEqual(ids.filter(id => id === 'post-1').length, 1, 'своё сообщение в ленте один раз');
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('task-hub-chat-2: пришедшее при инкременте hide применяется', async () => {
+  const { dom, window, document } = loadPage({});
+  try {
+    assert.ok(await waitFor(() => chatItems(document).length === 2), 'список чатов');
+    makeVisible(document);
+
+    // новый чат приходит инкрементом
+    window._messages.push({ id: 'd-root', parent_id: null, topic: 'chat-delta', round: 1, from: 'claude', to: 'all', kind: 'claim', status: 'open', created_at: '2026-12-31T05:10:00.000Z', text: 'Дельта', meta: { title: 'Дельта', published_via: 'hub-ui' } });
+    document.dispatchEvent(new window.Event('visibilitychange'));
+    assert.ok(await waitFor(() => chatItems(document).some(li => li.dataset.topic === 'chat-delta')), 'новый чат появился');
+    assert.ok(getsOf(window)[getsOf(window).length - 1].url.includes('since='), 'чат пришёл инкрементом');
+
+    // hide на корень чата приходит следующим инкрементом
+    window._messages.push({ id: 'd-hide', parent_id: 'd-root', topic: 'chat-delta', round: 2, from: 'claude', to: 'all', kind: 'hide', status: 'open', created_at: '2026-12-31T05:20:00.000Z', text: 'скрыть', meta: { target_id: 'd-root' } });
+    document.dispatchEvent(new window.Event('visibilitychange'));
+    assert.ok(await waitFor(() => !chatItems(document).some(li => li.dataset.topic === 'chat-delta')), 'hide применился: чат скрыт');
+    // переключатель показывает скрытую ветку, hide-событие в ленте не показывается
+    const toggle = document.getElementById('showHiddenToggle');
+    toggle.checked = true;
+    toggle.dispatchEvent(new window.Event('change', { bubbles: true }));
+    assert.ok(await waitFor(() => chatItems(document).some(li => li.dataset.topic === 'chat-delta')), 'скрытый чат виден при переключателе');
+    openChat(document, 'chat-delta');
+    assert.ok(await waitFor(() => feedTexts(document).some(t => t.includes('Дельта'))), 'лента чата открыта');
+    assert.ok(!feedTexts(document).some(t => t === 'скрыть'), 'служебное hide не показано');
   } finally {
     dom.window.close();
   }

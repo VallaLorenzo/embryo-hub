@@ -328,6 +328,18 @@ async function filterMessages(filters) {
     paramIndex++;
   }
 
+  // since (необязательный, ISO-8601): только сообщения с created_at > since.
+  // Пустая строка / null / undefined = без фильтра (как в getInbox).
+  const since = filters.since;
+  if (since !== undefined && since !== null && String(since).trim() !== '') {
+    if (Number.isNaN(Date.parse(since))) {
+      throw new Error('Invalid since parameter: expected ISO-8601 date');
+    }
+    query += ` AND created_at > $${paramIndex}`;
+    params.push(since);
+    paramIndex++;
+  }
+
   query += ' ORDER BY created_at ASC';
   const result = await pool.query(query, params);
   return result.rows.map(mapRow);
