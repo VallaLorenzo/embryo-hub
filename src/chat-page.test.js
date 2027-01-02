@@ -42,6 +42,7 @@ function loadPage(opts) {
 
   const setupScript = `
     window._messages = ${initial};
+    window._threadMessages = ${JSON.stringify(o.threadMessages || [])};
     window._seq = 0;
     window._fetchLog = [];
     window._failPost = ${o.failPost ? 'true' : 'false'};
@@ -80,6 +81,13 @@ function loadPage(opts) {
           list = list.filter(x => Date.parse(x.created_at) > t);
         }
         return json(200, { messages: list });
+      }
+      if (u.pathname.startsWith('/thread/')) {
+        const id = decodeURIComponent(u.pathname.slice('/thread/'.length));
+        const all = window._messages.concat(window._threadMessages || []);
+        const target = all.find(x => x && x.id === id);
+        if (!target) return json(404, { error: 'Message not found' });
+        return json(200, { root_to_node: [target], replies: [], subtree: [] });
       }
       return json(404, { error: 'Not found' });
     };
@@ -648,6 +656,213 @@ test('task-hub-chat-2: пришедшее при инкременте hide пр�
     openChat(document, 'chat-delta');
     assert.ok(await waitFor(() => feedTexts(document).some(t => t.includes('Дельта'))), 'лента чата открыта');
     assert.ok(!feedTexts(document).some(t => t === 'скрыть'), 'служебное hide не показано');
+  } finally {
+    dom.window.close();
+  }
+});
+
+// ---- ТЗ v2: кликабельные ссылки на сообщения ----
+function refFixtureMessages() {
+  const list = fixtureMessages();
+  list.push(
+    { id: 'msg_aaaaaaaa', parent_id: 'a-root', topic: 'chat-alpha', round: 4, from: 'claude', to: 'all', kind: 'claim', status: 'open', created_at: '2026-12-31T01:10:00.000Z', text: 'Цель <b>А</b>', meta: { published_via: 'hub-ui' } },
+    { id: 'msg_bbbbbbbb', parent_id: 'b-root', topic: 'chat-beta', round: 2, from: 'glm', to: 'all', kind: 'claim', status: 'open', created_at: '2026-12-31T02:10:00.000Z', text: 'Длинный ' + 'я'.repeat(260), meta: { published_via: 'hub-ui' } },
+    { id: 'bootstrap-core-v6', parent_id: 'a-root', topic: 'chat-alpha', round: 5, from: 'coordinator', to: 'all', kind: 'claim', status: 'open', created_at: '2026-12-31T01:11:00.000Z', text: 'Ядро', meta: { published_via: 'hub-ui' } },
+    { id: 'a-links', parent_id: 'a-root', topic: 'chat-alpha', round: 6, from: 'deepseek', to: 'all', kind: 'claim', status: 'open', created_at: '2026-12-31T01:12:00.000Z', text: 'Ссылки: msg_aaaaaaaa, (msg_bbbbbbbb) и bootstrap-core-v6. Код `msg_aaaaaaaa`. Нет: msg_deadbeef и persona-ghost-v9, ещё msg_deadbeef.', meta: { published_via: 'hub-ui' } }
+  );
+  return list;
+}
+
+function refsOf(document, id) {
+  return Array.from(document.querySelectorAll('#chatFeed .msg-ref')).filter(el => el.dataset.refId === id);
+}
+function threadFetches(window, id) {
+  return Array.from(window._fetchLog).filter(e => e.method === 'GET' && e.url.startsWith('/thread/' + id));
+}
+function hoverRef(window, el) {
+  el.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true, relatedTarget: null }));
+}
+function leaveRef(window, el) {
+  el.dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true, relatedTarget: null }));
+}
+
+test('ТЗ v2 FR6: у каждого сообщения виден его id и DOM id = id сообщения', async () => {
+  const { dom, window, document } = loadPage({ messages: refFixtureMessages() });
+  try {
+    assert.ok(await waitFor(() => chatItems(document).length === 2), 'список чатов');
+    openChat(document, 'chat-alpha');
+    assert.ok(await waitFor(() => feedIds(document).includes('a-links')), 'лента открыта');
+    for (const el of document.querySelectorAll('#chatFeed .chat-msg')) {
+      const id = el.dataset.id;
+      assert.strictEqual(el.id, id, 'DOM id равен id сообщения: ' + id);
+      const idEl = el.querySelector('.msg-id');
+      assert.ok(idEl, 'показан .msg-id: ' + id);
+      assert.strictEqual(idEl.textContent, id, 'текст id сообщения: ' + id);
+    }
+    assert.ok(htmlRaw.includes('.msg-id') && /user-select:\s*text/.test(htmlRaw), 'id доступен для выделения');
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('ТЗ v2 FR1/FR3: 3+ разных id кликабельны, ведут в свою и чужую тему с подсветкой', async () => {
+  const { dom, window, document } = loadPage({ messages: refFixtureMessages() });
+  try {
+    assert.ok(await waitFor(() => chatItems(document).length === 2), 'список чатов');
+    openChat(document, 'chat-alpha');
+    assert.ok(await waitFor(() => feedIds(document).includes('a-links')), 'лента открыта');
+    assert.strictEqual(refsOf(document, 'msg_aaaaaaaa').length, 1, 'msg_aaaaaaaa — ссылка (не код)');
+    assert.strictEqual(refsOf(document, 'msg_bbbbbbbb').length, 1, 'msg_bbbbbbbb — ссылка');
+    assert.strictEqual(refsOf(document, 'bootstrap-core-v6').length, 1, 'словесный id из загруженных — ссылка');
+    assert.strictEqual(refsOf(document, 'persona-ghost-v9').length, 0, 'неизвестный словесный id — текст');
+    const textEl = document.querySelector('#chatFeed .chat-msg[data-id="a-links"] .msg-text');
+    assert.strictEqual(textEl.textContent, refFixtureMessages().find(m => m.id === 'a-links').text, 'текст сообщения не искажён');
+    assert.ok(textEl.querySelector('code'), 'код-сегмент отрисован как code');
+
+    refsOf(document, 'msg_aaaaaaaa')[0].click();
+    assert.ok(await waitFor(() => {
+      const t = document.querySelector('#chatFeed .chat-msg[data-id="msg_aaaaaaaa"]');
+      return t && t.classList.contains('highlight');
+    }), 'цель в том же чате подсвечена');
+
+    refsOf(document, 'msg_bbbbbbbb')[0].click();
+    assert.ok(await waitFor(() => document.getElementById('chatTopic').textContent === 'chat-beta'), 'перешли в chat-beta');
+    assert.ok(await waitFor(() => {
+      const t = document.querySelector('#chatFeed .chat-msg[data-id="msg_bbbbbbbb"]');
+      return t && t.id === 'msg_bbbbbbbb' && t.classList.contains('highlight');
+    }), 'цель в другой теме подсвечена');
+
+    openChat(document, 'chat-alpha');
+    assert.ok(await waitFor(() => feedIds(document).includes('a-links')), 'снова chat-alpha');
+    refsOf(document, 'bootstrap-core-v6')[0].click();
+    assert.ok(await waitFor(() => {
+      const t = document.querySelector('#chatFeed .chat-msg[data-id="bootstrap-core-v6"]');
+      return t && t.classList.contains('highlight');
+    }), 'словесный id ведёт к сообщению');
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('ТЗ v2 FR4/FR5: tooltip при наведении и фокусе, обрезка 200, Esc, без запроса для загруженных', async () => {
+  const { dom, window, document } = loadPage({ messages: refFixtureMessages() });
+  try {
+    assert.ok(await waitFor(() => chatItems(document).length === 2), 'список чатов');
+    openChat(document, 'chat-alpha');
+    assert.ok(await waitFor(() => refsOf(document, 'msg_bbbbbbbb').length === 1), 'ссылки отрисованы');
+    const tip = document.getElementById('refTooltip');
+    const ref = refsOf(document, 'msg_bbbbbbbb')[0];
+    assert.ok(!ref.hasAttribute('title'), 'нет нативного title');
+    hoverRef(window, ref);
+    await sleep(50);
+    assert.strictEqual(tip.style.display, 'none', 'подсказка появляется с задержкой');
+    assert.ok(await waitFor(() => tip.style.display === 'block', 1500), 'подсказка показана при наведении');
+    const longText = refFixtureMessages().find(m => m.id === 'msg_bbbbbbbb').text;
+    assert.strictEqual(tip.textContent, longText.slice(0, 200) + '…', 'текст урезан до 200 + …');
+    assert.strictEqual(threadFetches(window, 'msg_bbbbbbbb').length, 0, 'загруженное сообщение не запрашивается');
+    leaveRef(window, ref);
+    assert.ok(await waitFor(() => tip.style.display === 'none'), 'скрытие при уходе курсора');
+
+    ref.dispatchEvent(new window.FocusEvent('focusin', { bubbles: true }));
+    assert.ok(await waitFor(() => tip.style.display === 'block', 1500), 'подсказка при фокусе');
+    document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    assert.ok(await waitFor(() => tip.style.display === 'none'), 'Esc скрывает подсказку');
+
+    const shortRef = refsOf(document, 'msg_aaaaaaaa')[0];
+    hoverRef(window, shortRef);
+    assert.ok(await waitFor(() => tip.style.display === 'block' && tip.textContent === 'Цель <b>А</b>', 1500), 'HTML в подсказке — текстом');
+    assert.strictEqual(tip.querySelectorAll('b').length, 0, 'подсказка не содержит HTML-элементов');
+    assert.strictEqual(threadFetches(window, 'msg_aaaaaaaa').length, 0, 'нет запроса для загруженной цели');
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('ТЗ v2 FR5: несуществующий id — один запрос, отрицательный кэш, затем обычный текст', async () => {
+  const { dom, window, document } = loadPage({ messages: refFixtureMessages() });
+  try {
+    assert.ok(await waitFor(() => chatItems(document).length === 2), 'список чатов');
+    openChat(document, 'chat-alpha');
+    assert.ok(await waitFor(() => refsOf(document, 'msg_deadbeef').length === 2), 'два вхождения — две ссылки');
+    assert.strictEqual(threadFetches(window, 'msg_deadbeef').length, 0, 'без упреждающих запросов');
+    assert.strictEqual(threadFetches(window, 'persona-ghost-v9').length, 0, 'словесный неизвестный не запрашивается');
+    refsOf(document, 'msg_deadbeef')[0].click();
+    assert.ok(await waitFor(() => refsOf(document, 'msg_deadbeef').length === 0, 1500), 'оба вхождения стали текстом');
+    assert.strictEqual(threadFetches(window, 'msg_deadbeef').length, 1, 'не более одного запроса на уникальный id');
+    const textEl = document.querySelector('#chatFeed .chat-msg[data-id="a-links"] .msg-text');
+    assert.strictEqual(textEl.textContent, refFixtureMessages().find(m => m.id === 'a-links').text, 'текст сохранён после замены');
+    openChat(document, 'chat-beta');
+    openChat(document, 'chat-alpha');
+    assert.ok(await waitFor(() => feedIds(document).includes('a-links')), 'лента снова открыта');
+    assert.strictEqual(refsOf(document, 'msg_deadbeef').length, 0, 'после перерисовки id остаётся текстом');
+    assert.strictEqual(threadFetches(window, 'msg_deadbeef').length, 1, 'повторного запроса нет');
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('ТЗ v2 FR5: цель не загружена — один запрос /thread, tooltip и переход', async () => {
+  const messages = fixtureMessages();
+  messages.push(
+    { id: 'a-links', parent_id: 'a-root', topic: 'chat-alpha', round: 6, from: 'deepseek', to: 'all', kind: 'claim', status: 'open', created_at: '2026-12-31T01:12:00.000Z', text: 'См. msg_12345678', meta: { published_via: 'hub-ui' } }
+  );
+  const target = { id: 'msg_12345678', parent_id: 'b-root', topic: 'chat-beta', round: 3, from: 'glm', to: 'all', kind: 'claim', status: 'open', created_at: '2026-12-31T02:20:00.000Z', text: 'Загружено через ветку', meta: { published_via: 'hub-ui' } };
+  const { dom, window, document } = loadPage({ messages, threadMessages: [target] });
+  try {
+    assert.ok(await waitFor(() => chatItems(document).length === 2), 'список чатов');
+    openChat(document, 'chat-alpha');
+    assert.ok(await waitFor(() => refsOf(document, 'msg_12345678').length === 1), 'ссылка на незагруженный id');
+    const tip = document.getElementById('refTooltip');
+    const ref = refsOf(document, 'msg_12345678')[0];
+    hoverRef(window, ref);
+    assert.ok(await waitFor(() => tip.style.display === 'block' && tip.textContent === 'Загружено через ветку', 1500), 'подсказка загружена через /thread');
+    assert.strictEqual(threadFetches(window, 'msg_12345678').length, 1, 'один запрос');
+    assert.strictEqual(ref.dataset.refState, 'ok', 'ссылка активирована после резолва');
+    leaveRef(window, ref);
+    hoverRef(window, ref);
+    await sleep(350);
+    assert.strictEqual(threadFetches(window, 'msg_12345678').length, 1, 'повторного запроса нет (кэш)');
+    ref.click();
+    assert.ok(await waitFor(() => document.getElementById('chatTopic').textContent === 'chat-beta'), 'перешли в тему цели');
+    assert.ok(await waitFor(() => {
+      const t = document.querySelector('#chatFeed .chat-msg[data-id="msg_12345678"]');
+      return t && t.classList.contains('highlight');
+    }), 'цель подсвечена');
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('ТЗ v2 FR: скрытая ветка и закрытая ветка — ссылка не активируется, tooltip с пояснением', async () => {
+  const messages = fixtureMessages();
+  messages.push(
+    { id: 'c-root', parent_id: null, topic: 'chat-gamma', round: 1, from: 'claude', to: 'all', kind: 'claim', status: 'open', created_at: '2026-12-31T03:10:00.000Z', text: 'Закрытая ветка', meta: { published_via: 'hub-ui' } },
+    { id: 'c-cp', parent_id: 'c-root', topic: 'chat-gamma', round: 2, from: 'claude', to: 'all', kind: 'closure-proposal', status: 'open', created_at: '2026-12-31T03:11:00.000Z', text: 'закрыть', meta: null },
+    { id: 'c-cl', parent_id: 'c-cp', topic: 'chat-gamma', round: 3, from: 'claude', to: 'all', kind: 'closure', status: 'open', created_at: '2026-12-31T03:12:00.000Z', text: 'закрыто', meta: null },
+    { id: 'a-dis', parent_id: 'a-root', topic: 'chat-alpha', round: 6, from: 'deepseek', to: 'all', kind: 'claim', status: 'open', created_at: '2026-12-31T01:12:00.000Z', text: 'Скрытое: a-hid и закрытое: c-root', meta: { published_via: 'hub-ui' } }
+  );
+  const { dom, window, document } = loadPage({ messages });
+  try {
+    assert.ok(await waitFor(() => chatItems(document).length === 3), 'список чатов');
+    openChat(document, 'chat-alpha');
+    assert.ok(await waitFor(() => refsOf(document, 'a-hid').length === 1 && refsOf(document, 'c-root').length === 1, 2000), 'ссылки отрисованы');
+    const hiddenRef = refsOf(document, 'a-hid')[0];
+    const closedRef = refsOf(document, 'c-root')[0];
+    assert.ok(hiddenRef.classList.contains('msg-ref-disabled'), 'скрытая ветка — ссылка неактивна');
+    assert.strictEqual(hiddenRef.dataset.refState, 'disabled');
+    assert.strictEqual(hiddenRef.dataset.refReason, 'hidden');
+    assert.ok(closedRef.classList.contains('msg-ref-disabled'), 'закрытая ветка — ссылка неактивна');
+    assert.strictEqual(closedRef.dataset.refReason, 'closed');
+    hiddenRef.click();
+    closedRef.click();
+    await sleep(30);
+    assert.strictEqual(document.getElementById('chatTopic').textContent, 'chat-alpha', 'перехода нет');
+    const tip = document.getElementById('refTooltip');
+    hoverRef(window, closedRef);
+    assert.ok(await waitFor(() => tip.style.display === 'block', 1500), 'подсказка неактивной ссылки');
+    assert.ok(tip.textContent.includes('Закрытая ветка'), 'текст цели в подсказке');
+    assert.ok(tip.textContent.includes('Ветка закрыта'), 'пояснение в подсказке');
+    leaveRef(window, closedRef);
   } finally {
     dom.window.close();
   }

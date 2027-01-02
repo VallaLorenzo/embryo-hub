@@ -249,3 +249,59 @@ test('chat-logic: модуль подключается и в браузере (
   assert.ok(src.includes('EmbryoChat'));
   assert.ok(!/require\(/.test(src), 'chat-logic.js must not require() anything');
 });
+
+test('chat-logic: parseMessageText — строгие и словесные id, код, пунктуация, email/URL', () => {
+  const known = new Set(['bootstrap-core-v6', 'persona-core-p-seeker-v3']);
+  const src = 'См. msg_417af122, (msg_0a1b2c3d) и mem-p-seeker-0014; capsule-glm-0007.\n'
+    + 'bootstrap-core-v6 и persona-core-p-seeker-v3, а persona-unknown-v1 — просто текст.\n'
+    + 'Почта a.msg_417af122@example.com и https://x.test/msg_417af122 не ссылки.\n'
+    + 'Код: `msg_417af122` и ```\nmsg_0a1b2c3d\n```\n'
+    + 'Повтор: msg_417af122, msg_417af122\nmsg_417af122 в начале строки.';
+  const segs = Chat.parseMessageText(src, known);
+  assert.strictEqual(segs.map(s => s.text).join(''), src, 'текст сегментов совпадает с исходным');
+  const refs = segs.filter(s => s.type === 'ref');
+  assert.deepStrictEqual(
+    refs.map(r => r.id),
+    ['msg_417af122', 'msg_0a1b2c3d', 'mem-p-seeker-0014', 'capsule-glm-0007',
+      'bootstrap-core-v6', 'persona-core-p-seeker-v3',
+      'msg_417af122', 'msg_417af122', 'msg_417af122'],
+    'строгие id всегда, словесные — только из knownIds; каждое вхождение отдельно'
+  );
+  // код не становится ссылками
+  assert.ok(segs.some(s => s.type === 'code' && s.text.includes('`msg_417af122`')));
+  assert.ok(segs.some(s => s.type === 'code' && s.text.includes('msg_0a1b2c3d')));
+  // пунктуация рядом не входит в id
+  assert.ok(refs.every(r => r.text === r.id));
+  // неизвестный словесный id остаётся текстом
+  assert.ok(!refs.some(r => r.id === 'persona-unknown-v1'));
+  // похожие строки email/URL не дают ссылок (учитываем только ref внутри них)
+  const noKnown = Chat.parseMessageText('a.msg_417af122@example.com https://x.test/msg_417af122', known);
+  assert.deepStrictEqual(noKnown.filter(s => s.type === 'ref'), [], 'email/URL не ссылки');
+  // null/пусто
+  assert.deepStrictEqual(Chat.parseMessageText('', known), []);
+  assert.deepStrictEqual(Chat.parseMessageText(null, known), []);
+});
+
+test('chat-logic: truncateRefText — граница 200 символов и многоточие', () => {
+  const exactly = 'a'.repeat(200);
+  assert.strictEqual(Chat.truncateRefText(exactly, 200), exactly, '200 символов не усекаются');
+  assert.strictEqual(Chat.truncateRefText(exactly + 'b', 200), exactly + '…', '201 символ усечён до 200 + …');
+  assert.strictEqual(Chat.truncateRefText('коротко', 200), 'коротко');
+  assert.strictEqual(Chat.truncateRefText('', 200), '');
+  assert.strictEqual(Chat.truncateRefText('я'.repeat(201), 200), 'я'.repeat(200) + '…', 'кириллица посимвольно');
+});
+
+test('chat-logic: isThreadClosed — закрытая и открытая ветка', () => {
+  const open = Chat.isThreadClosed([msg({ id: 'o1', topic: 'chat-x' })], msg({ id: 'o1', topic: 'chat-x' }));
+  assert.strictEqual(open, false, 'открытая ветка');
+  const list = [
+    msg({ id: 'c1', topic: 'chat-x', kind: 'claim', created_at: '2026-12-31T00:00:01.000Z' }),
+    msg({ id: 'c2', parent_id: 'c1', topic: 'chat-x', kind: 'closure-proposal', created_at: '2026-12-31T00:00:02.000Z' }),
+    msg({ id: 'c3', parent_id: 'c2', topic: 'chat-x', kind: 'closure', created_at: '2026-12-31T00:00:03.000Z' })
+  ];
+  assert.strictEqual(Chat.isThreadClosed(list, list[0]), true, 'после closure ветка закрыта');
+  const reopened = list.concat([
+    msg({ id: 'c4', parent_id: 'c3', topic: 'chat-x', kind: 'reopen', created_at: '2026-12-31T00:00:04.000Z' })
+  ]);
+  assert.strictEqual(Chat.isThreadClosed(reopened, list[0]), false, 'после reopen снова открыта');
+});

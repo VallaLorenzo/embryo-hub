@@ -47,6 +47,14 @@
     .hidden-badge { display: inline-block; padding: 0.05rem 0.35rem; border-radius: 3px; font-size: 0.68rem; background: #eceff1; color: #455a64; }
     .fork-btn { margin-left: auto; padding: 0.1rem 0.45rem; border: 1px solid #ddd; border-radius: 3px; background: #fff; cursor: pointer; font-size: 0.72rem; }
     .msg-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.88rem; }
+    .msg-id { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.68rem; color: #8a8a8a; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+    .msg-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.82em; background: #f2f4f7; border-radius: 3px; }
+    .msg-ref { color: #1565c0; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+    .msg-ref:hover { color: #0d47a1; }
+    .msg-ref:focus { outline: 2px solid #90caf9; outline-offset: 1px; border-radius: 2px; }
+    .msg-ref.msg-ref-disabled { color: #888; text-decoration: dotted underline; cursor: default; }
+    .msg-ref.msg-ref-disabled:hover { color: #888; }
+    .ref-tooltip { position: fixed; z-index: 100; max-width: min(360px, calc(100vw - 16px)); padding: 0.45rem 0.55rem; background: #263238; color: #fff; font-size: 0.78rem; line-height: 1.35; border-radius: 4px; box-shadow: 0 2px 8px rgba(0,0,0,0.25); white-space: pre-wrap; overflow-wrap: anywhere; pointer-events: none; }
     .msg-title { font-weight: 600; font-size: 0.85rem; margin-bottom: 0.2rem; overflow-wrap: anywhere; }
     .msg-note { color: #666; font-size: 0.75rem; margin-top: 0.3rem; overflow-wrap: anywhere; }
     .msg-note a { color: #1565c0; }
@@ -146,6 +154,7 @@
       </form>
     </section>
   </main>
+  <div id="refTooltip" class="ref-tooltip" role="tooltip" style="display: none;"></div>
 
   <script src="/ui-actions.js"></script>
   <script src="/chat-logic.js"></script>
@@ -176,8 +185,18 @@
     let newChatState = null; // null | { forkedFrom: null|string, forkedTopic: string, slugTouched: bool }
     let pendingTopic = '';
     let highlightMessageId = '';
+    let highlightTimer = null;
+    const HIGHLIGHT_MS = 1500;
     let lastFeedTopic = null;
     let refreshTimer = null;
+    // Ссылки на сообщения: кэш резолва на время страницы (включая отрицательный)
+    const refCache = new Map(); // id -> { status: 'ok', msg } | { status: 'missing' }
+    const refPending = new Map(); // id -> Promise<{status, msg?}>
+    let renderRefContext = null; // { byId, hiddenRoots, knownIds } на время рендера ленты
+    const TOOLTIP_DELAY_MS = 200;
+    let tooltipTimer = null;
+    let tooltipTarget = null;
+    let tooltipToken = 0;
 
     // ---- Авторизация и хранение ключа — как в index.html ----
     function loadApiKeyFromStorage() {
@@ -411,10 +430,15 @@
       const prevScrollTop = feed.scrollTop;
       const topicChanged = lastFeedTopic !== selectedTopic;
 
-      if (!msgs.length) {
-        feed.innerHTML = '<div class="empty-state">В этом чате пока нет сообщений</div>';
-      } else {
-        feed.innerHTML = msgs.map(m => renderMessage(m, hiddenRoots.has(Chat.rootIdOf(m, byId)))).join('');
+      renderRefContext = buildRefContext();
+      try {
+        if (!msgs.length) {
+          feed.innerHTML = '<div class="empty-state">В этом чате пока нет сообщений</div>';
+        } else {
+          feed.innerHTML = msgs.map(m => renderMessage(m, hiddenRoots.has(Chat.rootIdOf(m, byId)))).join('');
+        }
+      } finally {
+        renderRefContext = null;
       }
 
       if (topicChanged || wasAtBottom) feed.scrollTop = feed.scrollHeight;
@@ -423,31 +447,92 @@
       applyHighlight();
     }
 
-    // Подсветка сообщения forked_from, если пришли по ссылке ?topic=...&msg=...
+    // Подсветка сообщения forked_from или перехода по ссылке ?topic=...&msg=...
     function applyHighlight() {
       if (!highlightMessageId) return;
-      const el = document.querySelector('#chatFeed .chat-msg[data-id="' + (window.CSS && CSS.escape ? CSS.escape(highlightMessageId) : highlightMessageId.replace(/"/g, '')) + '"]');
+      const targetId = highlightMessageId;
+      const escaped = (window.CSS && CSS.escape) ? CSS.escape(targetId) : targetId.replace(/"/g, '');
+      const el = document.querySelector('#chatFeed .chat-msg[data-id="' + escaped + '"]') || document.getElementById(targetId);
       if (!el) return;
+      if (highlightTimer) clearTimeout(highlightTimer);
       el.classList.add('highlight');
       if (typeof el.scrollIntoView === 'function') {
         try { el.scrollIntoView({ block: 'center' }); } catch { /* ignore */ }
       }
+      highlightTimer = setTimeout(() => { el.classList.remove('highlight'); }, HIGHLIGHT_MS);
       highlightMessageId = '';
+    }
+
+    // ---- Ссылки на сообщения (ТЗ v2) ----
+    function buildRefContext() {
+      const byId = new Map(allMessages.map(m => [m.id, m]));
+      const knownIds = new Set(byId.keys());
+      for (const [id, entry] of refCache) {
+        if (entry && entry.status === 'ok') {
+          knownIds.add(id);
+          if (entry.msg && !byId.has(id)) byId.set(id, entry.msg);
+        }
+      }
+      return { byId, hiddenRoots: Chat.hiddenRootIds(allMessages), knownIds };
+    }
+
+    function refTargetInfo(id, ctx) {
+      const cached = refCache.get(id);
+      if (cached && cached.status === 'missing') return { state: 'missing' };
+      const c = ctx || buildRefContext();
+      let msg = c.byId.get(id);
+      if (!msg && cached && cached.status === 'ok') msg = cached.msg;
+      if (!msg) return { state: 'unknown' };
+      const root = Chat.rootIdOf(msg, c.byId);
+      if (c.hiddenRoots.has(root) && !showHidden) return { state: 'disabled', reason: 'hidden', msg };
+      if (Chat.isThreadClosed(allMessages, msg)) return { state: 'disabled', reason: 'closed', msg };
+      return { state: 'ok', msg };
+    }
+
+    function refHtml(seg, info) {
+      const text = escapeHtml(seg.text);
+      const idAttr = escapeHtml(seg.id);
+      if (info.state === 'ok') {
+        return '<a class="msg-ref" href="#' + idAttr + '" data-ref-id="' + idAttr + '" data-ref-state="ok">' + text + '</a>';
+      }
+      if (info.state === 'disabled') {
+        return '<span class="msg-ref msg-ref-disabled" tabindex="0" role="link" aria-disabled="true" data-ref-id="' + idAttr + '" data-ref-state="disabled" data-ref-reason="' + escapeHtml(info.reason || '') + '">' + text + '</span>';
+      }
+      // Строгий id, которого ещё нет среди загруженных сообщений: проверим при первом наведении/клике.
+      return '<a class="msg-ref msg-ref-pending" href="#' + idAttr + '" data-ref-id="' + idAttr + '" data-ref-state="unknown">' + text + '</a>';
+    }
+
+    function renderMessageText(text, ctx) {
+      const c = ctx || buildRefContext();
+      const segs = Chat.parseMessageText(text, c.knownIds);
+      let html = '';
+      for (const seg of segs) {
+        if (seg.type === 'text') html += escapeHtml(seg.text);
+        else if (seg.type === 'code') html += '<code class="msg-code">' + escapeHtml(seg.text) + '</code>';
+        else {
+          const info = refTargetInfo(seg.id, c);
+          if (info.state === 'missing') html += escapeHtml(seg.text);
+          else html += refHtml(seg, info);
+        }
+      }
+      return html;
     }
 
     function renderMessage(m, hidden) {
       const meta = m.meta && typeof m.meta === 'object' ? m.meta : {};
       const mentions = Array.isArray(meta.mentions) ? meta.mentions.filter(p => typeof p === 'string' && p) : [];
       const parts = [];
-      parts.push('<div class="chat-msg' + (hidden ? ' hidden-branch' : '') + '" data-id="' + escapeHtml(m.id) + '">');
+      // DOM id = id сообщения: якорь для перехода по ссылке (ТЗ FR3/FR6)
+      parts.push('<div class="chat-msg' + (hidden ? ' hidden-branch' : '') + '" id="' + escapeHtml(m.id) + '" data-id="' + escapeHtml(m.id) + '">');
       parts.push('<div class="msg-head">'
         + '<span class="msg-author">' + escapeHtml(m.from || '?') + '</span>'
         + '<span class="msg-time">' + escapeHtml(formatTime(m.created_at)) + '</span>'
+        + '<span class="msg-id">' + escapeHtml(m.id) + '</span>'
         + (hidden ? '<span class="hidden-badge">скрыта</span>' : '')
         + '<button type="button" class="fork-btn" data-id="' + escapeHtml(m.id) + '">Ответвить</button>'
         + '</div>');
       if (meta.title) parts.push('<div class="msg-title">' + escapeHtml(meta.title) + '</div>');
-      parts.push('<div class="msg-text">' + escapeHtml(m.text || '') + '</div>');
+      parts.push('<div class="msg-text">' + renderMessageText(m.text || '', renderRefContext || buildRefContext()) + '</div>');
       if (meta.forked_from) {
         const srcMsg = allMessages.find(x => x && x.id === meta.forked_from);
         const srcTopic = (srcMsg && srcMsg.topic) ? srcMsg.topic : (meta.forked_topic || '');
@@ -468,6 +553,197 @@
       }
       parts.push('</div>');
       return parts.join('');
+    }
+
+    // ---- Резолв ссылок, tooltip и переход к сообщению ----
+    function refElements(id) {
+      return Array.from(document.querySelectorAll('#chatFeed .msg-ref'))
+        .filter(el => el.dataset.refId === id);
+    }
+
+    function replaceRefWithText(id) {
+      for (const el of refElements(id)) {
+        if (el === tooltipTarget) hideRefTooltip();
+        const textNode = document.createTextNode(el.textContent || '');
+        if (el.parentNode) el.parentNode.replaceChild(textNode, el);
+      }
+    }
+
+    function updateRefElements(id) {
+      const info = refTargetInfo(id);
+      if (info.state === 'missing') { replaceRefWithText(id); return; }
+      for (const el of refElements(id)) {
+        if (info.state === 'ok') {
+          el.dataset.refState = 'ok';
+          el.classList.remove('msg-ref-pending', 'msg-ref-disabled');
+          if (el.dataset.refReason) delete el.dataset.refReason;
+          if (el.setAttribute) el.setAttribute('href', '#' + id);
+          if (el.removeAttribute) el.removeAttribute('aria-disabled');
+        } else if (info.state === 'disabled') {
+          el.dataset.refState = 'disabled';
+          el.dataset.refReason = info.reason || '';
+          el.classList.remove('msg-ref-pending');
+          el.classList.add('msg-ref-disabled');
+          if (el.setAttribute) el.setAttribute('aria-disabled', 'true');
+        }
+      }
+    }
+
+    // Один запрос на уникальный id за время жизни страницы; отрицательный ответ тоже кэшируется.
+    function resolveRef(id) {
+      if (refCache.has(id)) return Promise.resolve(refCache.get(id));
+      if (refPending.has(id)) return refPending.get(id);
+      const p = (async () => {
+        let entry = { status: 'missing' };
+        try {
+          const res = await fetch(API_BASE + '/thread/' + encodeURIComponent(id) + '?tree=1', { headers: getAuthHeaders() });
+          if (res.ok) {
+            const data = await res.json();
+            const list = [];
+            if (Array.isArray(data.root_to_node)) list.push(...data.root_to_node);
+            if (Array.isArray(data.replies)) list.push(...data.replies);
+            if (Array.isArray(data.subtree)) list.push(...data.subtree);
+            let target = null;
+            for (const m of list) {
+              if (m && m.id === id) { target = m; break; }
+            }
+            if (target) entry = { status: 'ok', msg: target };
+          }
+        } catch { /* сеть/парсинг — считаем, что id не найден */ }
+        refCache.set(id, entry);
+        refPending.delete(id);
+        return entry;
+      })();
+      refPending.set(id, p);
+      return p;
+    }
+
+    async function resolveAndApply(id) {
+      const entry = await resolveRef(id);
+      if (entry.status === 'ok') updateRefElements(id);
+      else replaceRefWithText(id);
+      return entry;
+    }
+
+    const REF_DISABLED_NOTES = {
+      hidden: 'Сообщение в скрытой ветке — переход недоступен',
+      closed: 'Ветка закрыта — переход недоступен'
+    };
+
+    function tooltipTextFor(msg, reason) {
+      const raw = msg && typeof msg.text === 'string' ? msg.text : '';
+      let out = Chat.truncateRefText(raw, 200);
+      if (reason) out += (out ? '\n\n' : '') + (REF_DISABLED_NOTES[reason] || 'Переход недоступен');
+      return out;
+    }
+
+    function showRefTooltip(el, text) {
+      const tt = document.getElementById('refTooltip');
+      if (!tt) return;
+      tt.textContent = text; // только текст, не HTML
+      tt.style.display = 'block';
+      const margin = 8;
+      const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, bottom: 0 };
+      const ttRect = tt.getBoundingClientRect ? tt.getBoundingClientRect() : { width: 0, height: 0 };
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1024;
+      const vh = window.innerHeight || document.documentElement.clientHeight || 768;
+      let left = rect.left;
+      let top = rect.bottom + 6;
+      if (left + ttRect.width > vw - margin) left = vw - margin - ttRect.width;
+      if (left < margin) left = margin;
+      // Подсказка не перекрывает ссылку: снизу, иначе сверху; в крайнем случае — в пределах экрана.
+      if (top + ttRect.height > vh - margin) {
+        const above = rect.top - 6 - ttRect.height;
+        top = above >= margin ? above : Math.max(margin, vh - margin - ttRect.height);
+      }
+      tt.style.left = Math.round(left) + 'px';
+      tt.style.top = Math.round(top) + 'px';
+    }
+
+    function hideRefTooltip() {
+      tooltipToken++;
+      if (tooltipTimer) { clearTimeout(tooltipTimer); tooltipTimer = null; }
+      tooltipTarget = null;
+      const tt = document.getElementById('refTooltip');
+      if (tt) tt.style.display = 'none';
+    }
+
+    function scheduleRefTooltip(el) {
+      if (!el) return;
+      if (tooltipTarget === el && tooltipTimer === null) return; // уже показана
+      if (tooltipTimer) clearTimeout(tooltipTimer);
+      tooltipTarget = el;
+      const token = ++tooltipToken;
+      tooltipTimer = setTimeout(() => {
+        tooltipTimer = null;
+        prepareRefTooltip(el, token);
+      }, TOOLTIP_DELAY_MS);
+    }
+
+    async function prepareRefTooltip(el, token) {
+      if (token !== tooltipToken || tooltipTarget !== el || !el.isConnected) return;
+      const id = el.dataset.refId;
+      if (!id) return;
+      const state = el.dataset.refState;
+      if (state === 'disabled') {
+        const info = refTargetInfo(id);
+        const msg = info.msg || (refCache.get(id) && refCache.get(id).msg) || null;
+        if (msg) showRefTooltip(el, tooltipTextFor(msg, el.dataset.refReason || info.reason));
+        else showRefTooltip(el, REF_DISABLED_NOTES[el.dataset.refReason] || 'Переход недоступен');
+        return;
+      }
+      if (state === 'ok') {
+        const info = refTargetInfo(id);
+        const msg = info.msg || (refCache.get(id) && refCache.get(id).msg) || null;
+        if (msg) showRefTooltip(el, tooltipTextFor(msg));
+        return;
+      }
+      // unknown: один запрос к /thread/<id>, результат кэшируется
+      const entry = await resolveAndApply(id);
+      if (token !== tooltipToken || tooltipTarget !== el || !el.isConnected) return;
+      if (entry.status === 'ok') {
+        if (el.dataset.refState === 'disabled') {
+          const info = refTargetInfo(id);
+          showRefTooltip(el, tooltipTextFor(info.msg || entry.msg, el.dataset.refReason || info.reason));
+        } else {
+          showRefTooltip(el, tooltipTextFor(entry.msg));
+        }
+      }
+    }
+
+    function goToMessage(msg) {
+      if (!msg || !msg.id) return;
+      if (!allMessages.some(m => m && m.id === msg.id)) {
+        allMessages = Chat.mergeMessages(allMessages, [msg]);
+      }
+      const ctx = buildRefContext();
+      const target = ctx.byId.get(msg.id);
+      if (!target) return;
+      if (ctx.hiddenRoots.has(Chat.rootIdOf(target, ctx.byId)) && !showHidden) return;
+      if (Chat.isThreadClosed(allMessages, target)) return;
+      hideRefTooltip();
+      highlightMessageId = msg.id;
+      if (selectedTopic !== target.topic) selectChat(target.topic);
+      else renderChatFeed();
+      try {
+        history.replaceState(null, '', '/chat.html?topic=' + encodeURIComponent(target.topic || '')
+          + '&msg=' + encodeURIComponent(target.id));
+      } catch { /* ignore */ }
+    }
+
+    async function activateRef(el) {
+      if (!el || !el.isConnected) return;
+      const id = el.dataset.refId;
+      if (!id) return;
+      if (el.dataset.refState === 'disabled') return;
+      if (el.dataset.refState === 'unknown') {
+        const entry = await resolveAndApply(id);
+        if (entry.status !== 'ok' || !el.isConnected) return;
+        if (el.dataset.refState === 'disabled') return;
+      }
+      const info = refTargetInfo(id);
+      if (info.state !== 'ok' || !info.msg) return;
+      goToMessage(info.msg);
     }
 
     function currentMentions(topic) {
@@ -746,9 +1022,47 @@
       }
     });
 
-    document.getElementById('chatFeed').addEventListener('click', (e) => {
+    const feedEl = document.getElementById('chatFeed');
+    feedEl.addEventListener('click', (e) => {
       const btn = e.target && e.target.closest ? e.target.closest('.fork-btn') : null;
       if (btn && btn.dataset.id) openNewChat(btn.dataset.id);
+    });
+    // Ссылки на сообщения: клик, клавиатура, подсказка при наведении и фокусе
+    feedEl.addEventListener('click', (e) => {
+      const ref = e.target && e.target.closest ? e.target.closest('.msg-ref') : null;
+      if (!ref) return;
+      e.preventDefault();
+      activateRef(ref);
+    });
+    feedEl.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const ref = e.target && e.target.closest ? e.target.closest('.msg-ref') : null;
+      if (!ref) return;
+      e.preventDefault();
+      activateRef(ref);
+    });
+    feedEl.addEventListener('mouseover', (e) => {
+      const ref = e.target && e.target.closest ? e.target.closest('.msg-ref') : null;
+      if (!ref) return;
+      if (e.relatedTarget && ref.contains(e.relatedTarget)) return;
+      scheduleRefTooltip(ref);
+    });
+    feedEl.addEventListener('mouseout', (e) => {
+      const ref = e.target && e.target.closest ? e.target.closest('.msg-ref') : null;
+      if (!ref) return;
+      if (e.relatedTarget && ref.contains(e.relatedTarget)) return;
+      if (tooltipTarget === ref) hideRefTooltip();
+    });
+    feedEl.addEventListener('focusin', (e) => {
+      const ref = e.target && e.target.closest ? e.target.closest('.msg-ref') : null;
+      if (ref) scheduleRefTooltip(ref);
+    });
+    feedEl.addEventListener('focusout', (e) => {
+      const ref = e.target && e.target.closest ? e.target.closest('.msg-ref') : null;
+      if (ref && tooltipTarget === ref) hideRefTooltip();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') hideRefTooltip();
     });
 
     document.getElementById('authSubmit').addEventListener('click', () => {

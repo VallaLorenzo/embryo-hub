@@ -263,6 +263,123 @@
     return Array.from(map.values()).sort(byTimeAsc);
   }
 
+  // ---- Ссылки на сообщения в тексте (ТЗ v2: кликабельные ссылки и tooltip) ----
+  // Строгие шаблоны id распознаются всегда; словесные id — только если id
+  // уже есть в загруженных сообщениях (knownIds).
+  const MSG_REF_RE = /^msg_[0-9a-fA-F]{8}$/;
+  const MEM_REF_RE = /^mem-[a-z0-9][a-z0-9_-]*-[0-9]{4}$/;
+  const CAPSULE_REF_RE = /^capsule-[a-z0-9][a-z0-9_-]*-[0-9]{4}$/;
+  // Кандидат в id: буквы/цифры/подчёркивание/дефис; пунктуация рядом не входит.
+  const REF_TOKEN_SRC = '[A-Za-z0-9_][A-Za-z0-9_-]*';
+  // Сегменты кода: ```…``` (многострочный) и `…` (инлайн, в пределах строки).
+  const CODE_SEGMENT_RE = /(```[\s\S]*?```|`[^`\n]*`)/g;
+  // Что не должно превращаться в ссылки даже при наличии id внутри.
+  const URL_IN_TEXT_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|www\.)[^\s<>"'`]+/gi;
+  const EMAIL_IN_TEXT_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+
+  function isStrictRefId(token) {
+    return MSG_REF_RE.test(token) || MEM_REF_RE.test(token) || CAPSULE_REF_RE.test(token);
+  }
+
+  function splitCodeSegments(text) {
+    const src = String(text == null ? '' : text);
+    const out = [];
+    const re = new RegExp(CODE_SEGMENT_RE.source, 'g');
+    let last = 0;
+    let m;
+    while ((m = re.exec(src))) {
+      if (m.index > last) out.push({ code: false, text: src.slice(last, m.index) });
+      out.push({ code: true, text: m[0] });
+      last = m.index + m[0].length;
+    }
+    if (last < src.length) out.push({ code: false, text: src.slice(last) });
+    return out;
+  }
+
+  function excludedIntervals(segment) {
+    const intervals = [];
+    for (const re of [EMAIL_IN_TEXT_RE, URL_IN_TEXT_RE]) {
+      const r = new RegExp(re.source, re.flags);
+      let m;
+      while ((m = r.exec(segment))) {
+        intervals.push([m.index, m.index + m[0].length]);
+      }
+    }
+    return intervals;
+  }
+
+  // Разбор текста сообщения на сегменты: text | code | ref.
+  // Возвращает массив { type, text, id? } в исходном порядке; textContent
+  // всех сегментов вместе равен исходному тексту.
+  function parseMessageText(text, knownIds) {
+    const src = String(text == null ? '' : text);
+    const known = knownIds instanceof Set
+      ? knownIds
+      : new Set(Array.isArray(knownIds) ? knownIds : []);
+    const out = [];
+    const pushText = (s) => {
+      if (!s) return;
+      const prev = out[out.length - 1];
+      if (prev && prev.type === 'text') prev.text += s;
+      else out.push({ type: 'text', text: s });
+    };
+    for (const seg of splitCodeSegments(src)) {
+      if (seg.code) {
+        out.push({ type: 'code', text: seg.text });
+        continue;
+      }
+      const s = seg.text;
+      const excluded = excludedIntervals(s);
+      const tokenRe = new RegExp(REF_TOKEN_SRC, 'g');
+      let last = 0;
+      let m;
+      while ((m = tokenRe.exec(s))) {
+        const start = m.index;
+        const end = start + m[0].length;
+        if (excluded.some(([a, b]) => start < b && end > a)) continue;
+        const token = m[0];
+        const strict = isStrictRefId(token);
+        if (!strict && !known.has(token)) continue;
+        if (start > last) pushText(s.slice(last, start));
+        out.push({ type: 'ref', text: token, id: token, strict });
+        last = end;
+      }
+      if (last < s.length) pushText(s.slice(last));
+    }
+    return out;
+  }
+
+  // Текст для tooltip: не длиннее max (по умолчанию 200) + «…» при усечении.
+  function truncateRefText(text, max) {
+    const limit = (Number.isFinite(max) && max > 0) ? Math.floor(max) : 200;
+    const chars = Array.from(String(text == null ? '' : text));
+    if (chars.length <= limit) return chars.join('');
+    return chars.slice(0, limit).join('') + '…';
+  }
+
+  // Ветка сообщения закрыта (closed или closed-disputed) — семантика
+  // thread-status.js / ui-actions.js по сообщениям той же ветки.
+  function isThreadClosed(messages, target) {
+    if (!target) return false;
+    const list = Array.isArray(messages) ? messages : [];
+    const byId = new Map(list.map(m => [m.id, m]));
+    const root = rootIdOf(target, byId);
+    const branch = list
+      .filter(m => m && rootIdOf(m, byId) === root)
+      .slice()
+      .sort(byTimeAsc);
+    let status = 'open';
+    for (const m of branch) {
+      const kind = m.kind;
+      if (kind === 'hide' || kind === 'unhide') continue;
+      if (kind === 'closure-proposal' && status === 'open') status = 'closure-pending';
+      else if (kind === 'closure' && status === 'closure-pending') status = 'closed';
+      else if (kind === 'critique' && status === 'closed') status = 'closed-disputed';
+      else if (kind === 'reopen' && (status === 'closed' || status === 'closed-disputed')) status = 'open';
+    }
+    return status === 'closed' || status === 'closed-disputed';
+  }
+
   // Участники для выбора адресатов: уникальные авторы из ленты + свой паспорт
   function knownParticipants(messages, selfPassport) {
     const set = new Set();
@@ -295,6 +412,13 @@
     buildMessagePayload,
     maxCreatedAt,
     mergeMessages,
-    knownParticipants
+    knownParticipants,
+    MSG_REF_RE,
+    MEM_REF_RE,
+    CAPSULE_REF_RE,
+    isStrictRefId,
+    parseMessageText,
+    truncateRefText,
+    isThreadClosed
   };
 }));
